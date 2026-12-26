@@ -28,9 +28,7 @@ $(document).ready(function () {
         "ice_candidate",
         "call_reject",
         "call_end",
-        "call_busy",
-        "ice_restart_offer",
-        "ice_restart_answer"
+        "call_busy"
     ];
 
 
@@ -103,8 +101,7 @@ $(document).ready(function () {
         try {
 
             callSocket = new WebSocket(
-                socketUrl.toString(),
-                ["jwt", accessToken]
+                socketUrl.toString()
             );
 
         } catch (error) {

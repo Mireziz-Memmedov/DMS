@@ -85,8 +85,6 @@ $(document).ready(function () {
     const liveMessages =
         new Map();
 
-    const pendingMessageStatuses = new Map();
-
 
     /*
      * IndexedDB hazırdır?
@@ -133,8 +131,6 @@ $(document).ready(function () {
     let reconnectTimer = null;
 
     let presenceTimer = null;
-
-    let typingStopTimer = null;
 
 
     /*
@@ -647,15 +643,6 @@ $(document).ready(function () {
                 call_duration:
                     message.call_duration ?? null,
 
-                deleted_for_everyone:
-                    Boolean(message.deleted_for_everyone),
-
-                delivery_status:
-                    message.delivery_status || "sent",
-
-                reactions:
-                    Array.isArray(message.reactions) ? message.reactions : [],
-
                 client_id:
                     message.client_id
                         ? String(message.client_id)
@@ -896,24 +883,6 @@ $(document).ready(function () {
             }
         );
 
-    }
-
-
-    function deleteMessageFromDB(messageId) {
-        if (!db || !messageId) {
-            return Promise.resolve(false);
-        }
-        return new Promise(function (resolve) {
-            try {
-                const transaction = db.transaction(MESSAGE_STORE, "readwrite");
-                transaction.objectStore(MESSAGE_STORE).delete(Number(messageId));
-                transaction.oncomplete = function () { resolve(true); };
-                transaction.onerror = function () { resolve(false); };
-            } catch (error) {
-                console.warn("Mesaj lokal cache-dən silinmədi:", error);
-                resolve(false);
-            }
-        });
     }
 
 
@@ -1600,66 +1569,6 @@ $(document).ready(function () {
     // LOAD MESSAGES API
     // =========================================================
 
-    function isChatVisible() {
-        return document.visibilityState === "visible" && document.hasFocus();
-    }
-
-
-    function setMessageStatusElement($status, status) {
-        const labels = {
-            sending: "Göndərilir",
-            sent: "Göndərildi",
-            delivered: "Çatdırıldı",
-            read: "Oxundu"
-        };
-        $status
-            .text(status === "read" || status === "delivered" ? "✓✓" : "✓")
-            .attr("aria-label", labels[status] || labels.sent)
-            .attr("title", labels[status] || labels.sent)
-            .toggleClass("is-read", status === "read")
-            .toggleClass("is-delivered", status === "delivered");
-    }
-
-
-    function updateMessageStatus(messageId, status) {
-        const $row = $messagesArea.find(
-            `.message-row[data-message-id="${escapeHtmlAttribute(messageId)}"]`
-        );
-        if (!$row.length) {
-            pendingMessageStatuses.set(String(messageId), status);
-            return;
-        }
-        if (!$row.hasClass("sent")) {
-            return;
-        }
-        setMessageStatusElement($row.find(".message-status"), status);
-    }
-
-
-    function markMessagesRead(messages) {
-        if (!isChatVisible() || !Array.isArray(messages)) {
-            return;
-        }
-        const ids = messages
-            .filter(function (message) {
-                return message.sender && currentUser &&
-                    String(message.sender.id) !== String(currentUser.id);
-            })
-            .map(function (message) { return Number(message.id); })
-            .filter(Number.isFinite);
-        if (!ids.length) {
-            return;
-        }
-        apiRequest({
-            url: API_URL + "/api/conversations/" + conversationId + "/messages/read/",
-            type: "POST",
-            contentType: "application/json",
-            data: JSON.stringify({ message_ids: ids })
-        }).fail(function (xhr) {
-            console.warn("Mesajlar oxunmuş kimi qeyd edilmədi:", xhr.responseText);
-        });
-    }
-
     function loadMessages() {
 
         apiRequest({
@@ -1750,8 +1659,6 @@ $(document).ready(function () {
 
                         }
                     );
-
-                    markMessagesRead(serverMessages);
 
 
                     if (
@@ -1886,20 +1793,12 @@ $(document).ready(function () {
                             <time></time>
 
                             ${isSent
-                    ? '<span class="message-status" aria-label="Göndərildi" title="Göndərildi">✓</span>'
+                    ? '<i class="fa-solid fa-check message-read"></i>'
                     : ''
                 }
 
                         </div>
 
-                    </div>
-
-                    <div class="message-reactions"></div>
-
-                    <div class="message-actions">
-                        <button type="button" data-message-action="reaction" aria-label="Bəyən">👍</button>
-                        <button type="button" data-message-action="hide">Özümdən sil</button>
-                        ${isSent ? '<button type="button" data-message-action="delete-everyone">Hamıdan sil</button>' : ''}
                     </div>
 
                 </div>
@@ -1928,24 +1827,8 @@ $(document).ready(function () {
 
             $message
                 .find("p")
-                .text(message.deleted_for_everyone ? "Bu mesaj silinib." : (message.content || ""));
+                .text(message.content || "");
 
-        }
-
-        if (isSent && !message.optimistic) {
-            setMessageStatusElement(
-                $message.find(".message-status"),
-                pendingMessageStatuses.get(String(message.id)) ||
-                    message.delivery_status ||
-                    (message.optimistic ? "sending" : "sent")
-            );
-            pendingMessageStatuses.delete(String(message.id));
-        }
-        renderMessageReactions($message, message.reactions || []);
-        $message.toggleClass("deleted-message", Boolean(message.deleted_for_everyone));
-        $message.find('[data-message-action="reaction"]').prop("disabled", Boolean(message.deleted_for_everyone));
-        if (message.deleted_for_everyone) {
-            $message.find('[data-message-action="delete-everyone"]').remove();
         }
 
 
@@ -1960,20 +1843,6 @@ $(document).ready(function () {
 
         return $message;
 
-    }
-
-
-    function renderMessageReactions($row, reactions) {
-        const $container = $row.find(".message-reactions").empty();
-        (reactions || []).forEach(function (reaction) {
-            const $button = $("<button>")
-                .attr("type", "button")
-                .attr("data-message-action", "reaction")
-                .attr("data-emoji", reaction.emoji)
-                .attr("aria-pressed", String(Boolean(reaction.reacted_by_me)))
-                .text(reaction.emoji + " " + reaction.count);
-            $container.append($button);
-        });
     }
 
 
@@ -2409,17 +2278,21 @@ $(document).ready(function () {
          * Check icon.
          */
 
-        if (isSent) {
-            setMessageStatusElement(
-                $optimistic.find(".message-status"),
-                serverMessage.delivery_status || "sent"
-            );
-        }
+        if (
+            isSent &&
+            !$optimistic.find(
+                ".message-read"
+            ).length
+        ) {
 
-        renderMessageReactions($optimistic, serverMessage.reactions || []);
-        if (serverMessage.deleted_for_everyone) {
-            $optimistic.find("p").text("Bu mesaj silinib.");
-            $optimistic.addClass("deleted-message");
+            $optimistic
+                .find(
+                    ".message-meta"
+                )
+                .append(
+                    '<i class="fa-solid fa-check message-read"></i>'
+                );
+
         }
 
 
@@ -3361,54 +3234,6 @@ $(document).ready(function () {
     );
 
 
-    $messagesArea.on("click", "[data-message-action]", function () {
-        const $button = $(this);
-        const $row = $button.closest(".message-row");
-        const messageId = Number($row.attr("data-message-id"));
-        const action = $button.attr("data-message-action");
-        if (!Number.isFinite(messageId)) {
-            return;
-        }
-        const baseUrl = API_URL + "/api/conversations/" + conversationId + "/messages/" + messageId + "/";
-
-        if (action === "reaction") {
-            const emoji = $button.attr("data-emoji") || "👍";
-            apiRequest({
-                url: baseUrl + "reaction/",
-                type: "POST",
-                contentType: "application/json",
-                data: JSON.stringify({ emoji: emoji })
-            }).done(function (response) {
-                const message = liveMessages.get(String(messageId));
-                if (message) {
-                    message.reactions = response.reactions || [];
-                    saveMessageToDB(message);
-                }
-                renderMessageReactions($row, response.reactions || []);
-            });
-            return;
-        }
-
-        if (action === "hide") {
-            apiRequest({ url: baseUrl + "hide/", type: "POST" }).done(function () {
-                $row.remove();
-                renderedMessageIds.delete(String(messageId));
-                liveMessages.delete(String(messageId));
-                deleteMessageFromDB(messageId);
-            });
-            return;
-        }
-
-        if (action === "delete-everyone") {
-            apiRequest({ url: baseUrl + "delete-everyone/", type: "POST" }).done(function (message) {
-                liveMessages.set(String(message.id), message);
-                $row.replaceWith(createMessageElement(message));
-                saveMessageToDB(message);
-            });
-        }
-    });
-
-
     // =========================================================
     // ENTER SEND
     // =========================================================
@@ -3449,12 +3274,6 @@ $(document).ready(function () {
                     this.scrollHeight,
                     120
                 ) + "px";
-
-            sendTypingState(true);
-            clearTimeout(typingStopTimer);
-            typingStopTimer = setTimeout(function () {
-                sendTypingState(false);
-            }, 1200);
 
         }
     );
@@ -3790,13 +3609,6 @@ $(document).ready(function () {
     // WEBSOCKET CONNECT
     // =========================================================
 
-    function sendTypingState(isTyping) {
-        if (socket && socket.readyState === WebSocket.OPEN) {
-            socket.send(JSON.stringify({ type: "typing", is_typing: Boolean(isTyping) }));
-        }
-    }
-
-
     function connectWebSocket() {
 
         /*
@@ -3870,7 +3682,10 @@ $(document).ready(function () {
             ) +
             "/ws/chat/" +
             conversationId +
-            "/";
+            "/?token=" +
+            encodeURIComponent(
+                accessToken
+            );
 
 
         const generation =
@@ -3879,8 +3694,7 @@ $(document).ready(function () {
 
         const newSocket =
             new WebSocket(
-                wsUrl,
-                ["jwt", accessToken]
+                wsUrl
             );
 
 
@@ -4058,64 +3872,6 @@ $(document).ready(function () {
                             // }
 
 
-                            if (data.type === "message_status") {
-                                updateMessageStatus(data.message_id, data.status);
-                                const statusMessage = liveMessages.get(String(data.message_id));
-                                if (statusMessage) {
-                                    statusMessage.delivery_status = data.status;
-                                    saveMessageToDB(statusMessage);
-                                }
-                                return;
-                            }
-
-                            if (data.type === "message_reactions") {
-                                const reactionMessage = liveMessages.get(String(data.message_id));
-                                if (reactionMessage) {
-                                    reactionMessage.reactions = data.reactions || [];
-                                    const $row = $messagesArea.find(
-                                        `.message-row[data-message-id="${escapeHtmlAttribute(data.message_id)}"]`
-                                    );
-                                    renderMessageReactions($row, reactionMessage.reactions);
-                                    saveMessageToDB(reactionMessage);
-                                }
-                                return;
-                            }
-
-                            if (data.type === "message_hidden") {
-                                $messagesArea.find(
-                                    `.message-row[data-message-id="${escapeHtmlAttribute(data.message_id)}"]`
-                                ).remove();
-                                renderedMessageIds.delete(String(data.message_id));
-                                liveMessages.delete(String(data.message_id));
-                                return;
-                            }
-
-                            if (data.type === "message_deleted" && data.message) {
-                                const deletedMessage = data.message;
-                                const $oldRow = $messagesArea.find(
-                                    `.message-row[data-message-id="${escapeHtmlAttribute(deletedMessage.id)}"]`
-                                );
-                                if ($oldRow.length) {
-                                    $oldRow.replaceWith(createMessageElement(deletedMessage));
-                                }
-                                liveMessages.set(String(deletedMessage.id), deletedMessage);
-                                saveMessageToDB(deletedMessage);
-                                return;
-                            }
-
-                            if (data.type === "typing") {
-                                const $status = $("#chatUserStatus");
-                                if (data.is_typing) {
-                                    $status.data("previous-status", $status.text());
-                                    $status.text("yazır...").addClass("typing");
-                                    clearTimeout($status.data("typing-timeout"));
-                                    $status.data("typing-timeout", setTimeout(function () {
-                                        $status.text($status.data("previous-status") || "").removeClass("typing");
-                                    }, 1800));
-                                }
-                                return;
-                            }
-
                             if (!data.message) {
 
                                 return;
@@ -4214,8 +3970,6 @@ $(document).ready(function () {
 
                             // Yalnız yeni əlavə edilən qarşı tərəf mesajı bildiriş yaradır.
                             if (inserted && isIncoming) {
-
-                                markMessagesRead([message]);
 
                                 if (shouldScroll) {
                                     scrollToBottom();

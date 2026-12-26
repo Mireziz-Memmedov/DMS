@@ -3,7 +3,6 @@
 
 <head>
     <meta charset="UTF-8">
-    <link rel="manifest" href="./manifest.webmanifest">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
     <title>DMS</title>
@@ -17,7 +16,6 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
 
     <script src="api.js" defer></script>
-    <script src="notifications.js" defer></script>
     <script src="translation.js" defer></script>
     <script src="dark-mode.js" defer></script>
     <script src="chats.js" defer></script>
@@ -55,20 +53,6 @@
 
 
             <div class="top-actions">
-
-                <button class="icon-button" id="pushNotificationsButton" type="button" aria-pressed="false">
-                    <i class="fa-solid fa-bell"></i>
-                    <span>Brauzer bildirişlərini aktiv et</span>
-                </button>
-
-                <label class="notification-preference">
-                    <input id="messagePushPreference" type="checkbox" checked>
-                    <span>Mesaj bildirişləri</span>
-                </label>
-                <label class="notification-preference">
-                    <input id="callPushPreference" type="checkbox" checked>
-                    <span>Zəng bildirişləri</span>
-                </label>
 
                 <!-- Search -->
                 <button class="icon-button" id="searchButton" type="button">
