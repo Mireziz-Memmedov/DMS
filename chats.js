@@ -468,6 +468,22 @@ $(document).ready(function () {
 
             chatItem.append(content);
 
+            const hideButton = $("<button>")
+                .addClass("conversation-hide-button")
+                .attr("type", "button")
+                .attr("aria-label", "Söhbəti siyahımdan sil")
+                .attr("title", "Söhbəti siyahımdan sil")
+                .text("×");
+            const muteButton = $("<button>")
+                .addClass("conversation-mute-button")
+                .attr("type", "button")
+                .attr("data-muted", String(Boolean(conversation.is_muted)))
+                .attr("aria-label", conversation.is_muted ? "Bildiriş səsini aç" : "Söhbəti səssizə al")
+                .attr("title", conversation.is_muted ? "Bildiriş səsini aç" : "Söhbəti səssizə al")
+                .text(conversation.is_muted ? "🔕" : "🔔");
+            chatItem.append(hideButton);
+            chatItem.append(muteButton);
+
             $("#chatList").append(chatItem);
 
         });
@@ -1003,6 +1019,45 @@ $(document).ready(function () {
     // =========================
     // CHAT CLICK
     // =========================
+
+    $(document).on("click", ".conversation-hide-button", function (event) {
+        event.stopPropagation();
+        const $item = $(this).closest(".chat-item");
+        const conversationId = $item.attr("data-conversation-id");
+        if (!conversationId) {
+            return;
+        }
+        apiRequest({
+            url: API_URL + "/api/conversations/" + conversationId + "/hide/",
+            type: "DELETE"
+        }).done(function () {
+            const cached = JSON.parse(localStorage.getItem("dmsConversations") || "[]")
+                .filter(function (conversation) {
+                    return String(conversation.id) !== String(conversationId);
+                });
+            localStorage.setItem("dmsConversations", JSON.stringify(cached));
+            loadConversations();
+        });
+    });
+
+    $(document).on("click", ".conversation-mute-button", function (event) {
+        event.stopPropagation();
+        const $button = $(this);
+        const conversationId = $button.closest(".chat-item").attr("data-conversation-id");
+        const muted = $button.attr("data-muted") !== "true";
+        apiRequest({
+            url: API_URL + "/api/conversations/" + conversationId + "/mute/",
+            type: "PUT",
+            contentType: "application/json",
+            data: JSON.stringify({ muted: muted })
+        }).done(function () {
+            $button.attr("data-muted", String(muted))
+                .attr("aria-label", muted ? "Bildiriş səsini aç" : "Söhbəti səssizə al")
+                .attr("title", muted ? "Bildiriş səsini aç" : "Söhbəti səssizə al")
+                .text(muted ? "🔕" : "🔔");
+            loadConversations();
+        });
+    });
 
     $(document).on(
         "click",

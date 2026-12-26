@@ -5,6 +5,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="manifest" href="./manifest.webmanifest">
 
     <title>DMS | Yazışma</title>
     <link rel="icon" href="Assets/DMS.png">
@@ -17,6 +18,7 @@
     <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
 
     <script src="api.js" defer></script>
+    <script src="notifications.js" defer></script>
     <script src="translation.js" defer></script>
     <script src="dark-mode.js" defer></script>
     <script src="chat.js" defer></script>
@@ -386,6 +388,9 @@
                 <!-- Active Call Actions -->
                 <div class="call-active-actions" id="callActiveActions" hidden>
 
+                    <select id="nativeAudioRouteSelect" class="native-audio-route" aria-label="Zəng səs çıxışı" hidden>
+                    </select>
+
                     <!-- Microphone -->
                     <button class="call-action-button" id="toggleMuteButton" type="button"
                         aria-label="Mikrofonu aktiv et" aria-pressed="true">
@@ -397,6 +402,11 @@
                     <button class="call-action-button" id="toggleSpeakerButton" type="button"
                         aria-label="Səs çıxışını dəyiş" aria-pressed="false">
                         <i class="fa-solid fa-volume-high"></i>
+                    </button>
+
+                    <button class="call-action-button" id="toggleMicrophoneDeviceButton" type="button"
+                        aria-label="Mikrofon qurğusunu dəyiş" aria-pressed="false">
+                        <i class="fa-solid fa-microphone"></i>
                     </button>
 
 

@@ -1215,3 +1215,57 @@ body.dark-mode .emoji-item
 
     .message-bubble
         max-width: 65%
+.message-actions
+    display: flex
+    flex-wrap: wrap
+    gap: 5px
+    margin-top: 5px
+
+    button
+        border: 0
+        border-radius: 12px
+        padding: 4px 8px
+        background: rgba(100, 116, 139, .12)
+        color: inherit
+        font: inherit
+        font-size: 11px
+        cursor: pointer
+
+        &:hover
+            background: rgba(59, 130, 246, .18)
+
+.message-reactions
+    display: flex
+    flex-wrap: wrap
+    gap: 4px
+    margin-top: 4px
+
+    button
+        border: 0
+        border-radius: 12px
+        padding: 3px 7px
+        background: rgba(59, 130, 246, .12)
+        cursor: pointer
+
+.message-status
+    margin-left: 5px
+    color: #64748b
+
+    &.is-delivered,
+    &.is-read
+        color: #2563eb
+
+.native-audio-route
+    max-width: 180px
+    min-height: 38px
+    padding: 0 8px
+    border: 1px solid rgba(255, 255, 255, .28)
+    border-radius: 20px
+    background: rgba(255, 255, 255, .12)
+    color: inherit
+    font: inherit
+    font-size: 11px
+
+.deleted-message .message-bubble p
+    color: #64748b
+    font-style: italic

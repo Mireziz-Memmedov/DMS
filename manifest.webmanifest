@@ -1,0 +1,17 @@
+{
+  "name": "DMS Mesajlaşma",
+  "short_name": "DMS",
+  "start_url": "./chats.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f5f7fb",
+  "theme_color": "#172033",
+  "icons": [
+    {
+      "src": "./Assets/DMS.png",
+      "sizes": "any",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
