@@ -168,3 +168,20 @@ Capacitor sync android və sync ios keçdi. Hər iki layihədə App 8.1.3 və Pu
 - Neon-da migration history `0006` səviyyəsində müşahidə olunub və PITR imkanları görünür, amma restore sınağı aparılmayıb. Buna görə production migration hələ bloklanır.
 - Firebase layihəsi, `google-services.json`, FCM service account, APNs və fiziki Android cihazı yoxdur. Real arxa fon bildirişi və cihazlararası zəng təsdiqlənməyib.
 - iOS build üçün macOS/Xcode və Apple imzası yoxdur. TURN konfiqurasiyasına toxunulmayıb.
+
+## Production sıfırlama və canlı yoxlama — 27 dekabr 2026
+
+- İstifadəçinin açıq təsdiqi ilə yalnız Neon `dms / production / neondb` bazasının `public` sxemi sıfırlandı. Başqa layihə, branch və baza dəyişdirilmədi.
+- Render `DMS_BE` servisi `99ee86e7f3ed8f6ff9e06328aa6dd89c7f28db35` commit-indən uğurla deploy oldu. Start command migration, `dms_preflight` və Daphne ASGI-ni ardıcıl işlədir.
+- Render logunda `users.0007`–`users.0014` daxil olmaqla bütün migration-lar `OK`, `Pending: 0`, PostgreSQL preflight `OK`, Redis `PING OK` və Daphne listener görünür.
+- Neon read-only yoxlaması: database `neondb`, `users` üçün 14 migration, son migration `0014_add_message_actions`, 24 public cədvəl, `users_message` və `users_devicereceipt` mövcuddur.
+- Production health endpoint `/healthz/` `200 application/json` qaytardı. Frontend GitHub Pages URL-i `200` qaytardı.
+- Yeni `admin` superuser hesabı yaradıldı və production API login real olaraq `200` qaytardı. Authenticated `/api/employees/` və `/api/conversations/` endpoint-ləri `200` qaytardı.
+- Administrator parolu repoya və loglara yazılmadı; Windows istifadəçisinə bağlı DPAPI qorunan faylda repo xaricində saxlanılır: `%LOCALAPPDATA%\DMS\initial-admin-password.xml`.
+- Lokal son Git yoxlaması: frontend `main` `a684603f4a123877345ecee7e61674d8e32294f3`, backend `main` `99ee86e7f3ed8f6ff9e06328aa6dd89c7f28db35`; hər iki iş ağacı təmizdir.
+
+### Qalan məhdudiyyətlər
+
+- Real FCM/APNs cihaz çatdırılması, fiziki Android audio marşrutu, iOS build və TURN-a bağlı zəng sınağı aparılmayıb. TURN konfiqurasiyasına toxunulmayıb.
+- Render Free planında interaktiv Shell yoxdur; Redis yoxlaması deploy preflight logundakı `PING OK` nəticəsi ilə təsdiqlənib.
+- Neon backup/PITR imkanları mövcuddur, lakin restore sınağı aparılmayıb. Baza artıq istifadəçi təsdiqi ilə təmiz qurulduğundan əvvəlki production məlumatları bərpa edilməyib.
