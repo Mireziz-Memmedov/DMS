@@ -11,7 +11,7 @@ $(document).ready(function () {
 
     const MAX_RECONNECT_DELAY = 10000;
 
-    const BACKEND_URL = "https://dms-be-fr6n.onrender.com";
+    const BACKEND_URL = API_URL;
 
     const CALL_SOCKET_URL = new URL(BACKEND_URL);
 
@@ -23,6 +23,7 @@ $(document).ready(function () {
     CALL_SOCKET_URL.pathname = "/ws/call/";
 
     const callSignalTypes = [
+        "call_taken", "ice_restart_offer", "ice_restart_answer",
         "call_offer",
         "call_answer",
         "ice_candidate",
@@ -45,7 +46,7 @@ $(document).ready(function () {
         try {
 
             const storedUser =
-                localStorage.getItem("currentUser");
+                authStore.getItem("currentUser");
 
             if (storedUser) {
                 return JSON.parse(storedUser);
@@ -71,7 +72,7 @@ $(document).ready(function () {
     function connectCallSocket() {
 
         const accessToken =
-            localStorage.getItem("accessToken");
+            authStore.getItem("accessToken");
 
         if (!accessToken) {
             return;
@@ -93,15 +94,11 @@ $(document).ready(function () {
             CALL_SOCKET_URL.toString()
         );
 
-        socketUrl.searchParams.set(
-            "token",
-            accessToken
-        );
-
         try {
 
             callSocket = new WebSocket(
-                socketUrl.toString()
+                socketUrl.toString(),
+                ["dms", "dms-auth." + accessToken]
             );
 
         } catch (error) {
@@ -154,6 +151,10 @@ $(document).ready(function () {
                 return;
             }
 
+            if (data?.type === "inbox") {
+                window.dispatchEvent(new CustomEvent("dms:inbox",{detail:data}));
+                return;
+            }
             if (
                 !data ||
                 typeof data !== "object" ||
@@ -179,6 +180,7 @@ $(document).ready(function () {
         // ==========================================
 
         callSocket.onclose = function () {
+            renewSocketSession(accessToken);
 
             console.warn(
                 "Call WebSocket bağlantısı bağlandı."

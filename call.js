@@ -21,6 +21,14 @@ $(document).ready(function () {
 
     const $toggleMuteButton = $("#toggleMuteButton");
     const $toggleSpeakerButton = $("#toggleSpeakerButton");
+    const $toggleMicrophoneDeviceButton = $("#toggleMicrophoneDeviceButton");
+    const $nativeAudioRouteSelect = $("#nativeAudioRouteSelect");
+    const nativeCallAudio = window.Capacitor && window.Capacitor.Plugins
+        ? window.Capacitor.Plugins.DMSCallAudio
+        : null;
+    const nativeCallKit = window.Capacitor && window.Capacitor.Plugins
+        ? window.Capacitor.Plugins.DMSCallKit
+        : null;
 
 
     // ==========================================
@@ -30,6 +38,7 @@ $(document).ready(function () {
     let callState = "idle";
 
     let isMuted = true;
+    let isSpeakerOutput = false;
 
     let defaultMicrophoneDeviceId = null;
     let currentMicrophoneDeviceId = null;
@@ -45,7 +54,6 @@ $(document).ready(function () {
     let callSeconds = 0;
 
     let callStartedAt = null;
-    let callHistorySaved = false;
 
     let callAudioStream = null;
     let microphoneRequestId = 0;
@@ -58,11 +66,24 @@ $(document).ready(function () {
 
     let callTargetUserId = null;
     let callConversationId = null;
+    let callId = null;
+    let ringTimer;
+    function ringDeadline() {
+        clearTimeout(ringTimer);
+        ringTimer = setTimeout(() => {
+            if (callState === "calling" || callState === "incoming") {
+                if (isCallInitiator) sendCallSignal("call_end", {});
+                resetCall(false);
+            }
+        }, 60000);
+    }
 
     let isCallInitiator = false;
     let isRemoteDescriptionSet = false;
     let isEndingCall = false;
     let isNegotiating = false;
+    let iceRestartTimer = null;
+    let iceRestartAttempts = 0;
 
 
     // ==========================================
@@ -70,6 +91,19 @@ $(document).ready(function () {
     // ==========================================
 
     function setCallAudioMode() {
+
+        if (nativeCallAudio) {
+            nativeCallAudio.startCallAudio().then(updateNativeAudioRoutes).catch(function (error) {
+                console.warn("Native zəng səs rejimi qurulmadı:", error);
+            });
+            return true;
+        }
+        if (nativeCallKit) {
+            nativeCallKit.startCallAudio().catch(function (error) {
+                console.warn("iOS zəng audio sessiyası qurulmadı:", error);
+            });
+            return true;
+        }
 
         try {
 
@@ -97,6 +131,33 @@ $(document).ready(function () {
 
         }
 
+    }
+
+
+    async function updateNativeAudioRoutes() {
+        if (!nativeCallAudio || !$nativeAudioRouteSelect.length) {
+            return;
+        }
+        try {
+            const result = await nativeCallAudio.listDevices();
+            const devices = result.devices || [];
+            $nativeAudioRouteSelect.empty().append(
+                $("<option>").val("system").text("Avtomatik çıxış")
+            );
+            devices.forEach(function (device) {
+                $nativeAudioRouteSelect.append(
+                    $("<option>").val(String(device.id)).text(device.label)
+                );
+            });
+            $nativeAudioRouteSelect.prop("hidden", false);
+            if (Number(result.selectedId) >= 0) {
+                $nativeAudioRouteSelect.val(String(result.selectedId));
+            } else {
+                $nativeAudioRouteSelect.val("system");
+            }
+        } catch (error) {
+            console.warn("Android səs çıxışları oxunmadı:", error);
+        }
     }
 
 
@@ -328,7 +389,8 @@ $(document).ready(function () {
             {
                 type: type,
                 to_user_id: Number(recipientId),
-                conversation_id: Number(callConversationId)
+                conversation_id: Number(callConversationId),
+                call_id: callId
             }
         );
 
@@ -392,19 +454,35 @@ $(document).ready(function () {
     function updateSpeakerButton() {
 
         $toggleSpeakerButton
-            .toggleClass("speaker-off", !isExternalMicrophone)
-            .attr("aria-pressed", String(isExternalMicrophone))
+            .toggleClass("speaker-off", !isSpeakerOutput)
+            .attr("aria-pressed", String(isSpeakerOutput))
             .attr(
                 "aria-label",
-                isExternalMicrophone
-                    ? "Daxili dinamik"
-                    : "Xarici dinamik"
+                isSpeakerOutput
+                    ? "Sistem səs çıxışına keç"
+                    : "Alternativ səs çıxışına keç"
             );
 
         $toggleSpeakerButton
             .find("i")
-            .toggleClass("fa-volume-xmark", isExternalMicrophone)
-            .toggleClass("fa-volume-high", !isExternalMicrophone);
+            .toggleClass("fa-volume-xmark", !isSpeakerOutput)
+            .toggleClass("fa-volume-high", isSpeakerOutput);
+
+    }
+
+
+    function updateMicrophoneDeviceButton() {
+        $toggleMicrophoneDeviceButton
+            .toggleClass("muted", !isExternalMicrophone)
+            .attr("aria-pressed", String(isExternalMicrophone))
+            .attr(
+                "aria-label",
+                isExternalMicrophone ? "Daxili mikrofona keç" : "Xarici mikrofona keç"
+            );
+        $toggleMicrophoneDeviceButton
+            .find("i")
+            .toggleClass("fa-microphone-slash", !isExternalMicrophone)
+            .toggleClass("fa-microphone", isExternalMicrophone);
 
     }
 
@@ -471,7 +549,7 @@ $(document).ready(function () {
     // CREATE WEBRTC CONNECTION
     // ==========================================
 
-    function createPeerConnection() {
+    async function createPeerConnection() {
 
         if (peerConnection) {
             return peerConnection;
@@ -613,6 +691,16 @@ $(document).ready(function () {
                 showActiveActions();
 
                 startCallTimer();
+                if (nativeCallAudio) {
+                    nativeCallAudio.keepCallActive().catch(() => {
+                        $callStatus.text("Zəngi davam etdirmək üçün tətbiqi açıq saxlayın");
+                    });
+                }
+                if (nativeCallKit && callId) {
+                    nativeCallKit.markCallConnected({ callId: callId }).catch(function (error) {
+                        console.warn("CallKit zəngin qoşulduğunu almadı:", error);
+                    });
+                }
 
             } else if (state === "connecting") {
 
@@ -631,6 +719,7 @@ $(document).ready(function () {
                 );
 
                 stopCallTimer();
+                scheduleIceRestart();
 
             } else if (state === "closed") {
 
@@ -655,6 +744,12 @@ $(document).ready(function () {
                 state === "connected" ||
                 state === "completed"
             ) {
+
+                iceRestartAttempts = 0;
+                if (iceRestartTimer) {
+                    clearTimeout(iceRestartTimer);
+                    iceRestartTimer = null;
+                }
 
                 if (
                     callState !== "idle" &&
@@ -691,6 +786,51 @@ $(document).ready(function () {
     // ==========================================
     // ENSURE AUDIO TRANSCEIVER
     // ==========================================
+
+    function scheduleIceRestart() {
+        if (!isCallInitiator || callState === "idle" || callState === "ending" || iceRestartTimer) {
+            return;
+        }
+        if (iceRestartAttempts >= 3) {
+            $callStatus.text("Şəbəkə bərpa olunmadı. Zəngi yenidən başlatmaq lazımdır.");
+            return;
+        }
+        iceRestartTimer = setTimeout(async function () {
+            iceRestartTimer = null;
+            if (!peerConnection || peerConnection.iceConnectionState === "connected" || peerConnection.iceConnectionState === "completed") {
+                return;
+            }
+            try {
+                iceRestartAttempts++;
+                $callStatus.text("Şəbəkə dəyişdi. Zəng bağlantısı bərpa edilir...");
+                if (typeof peerConnection.restartIce === "function") {
+                    peerConnection.restartIce();
+                }
+                const offer = await peerConnection.createOffer({ iceRestart: true });
+                await peerConnection.setLocalDescription(offer);
+                sendCallSignal("ice_restart_offer", { description: peerConnection.localDescription });
+            } catch (error) {
+                console.warn("ICE bağlantısı yenilənmədi:", error);
+                scheduleIceRestart();
+            }
+        }, 1200 * Math.max(1, iceRestartAttempts + 1));
+    }
+
+
+    async function handleIceRestartOffer(data) {
+        if (!peerConnection || !data.description) {
+            return;
+        }
+        try {
+            await peerConnection.setRemoteDescription(new RTCSessionDescription(data.description));
+            const answer = await peerConnection.createAnswer();
+            await peerConnection.setLocalDescription(answer);
+            sendCallSignal("ice_restart_answer", { description: peerConnection.localDescription });
+        } catch (error) {
+            console.warn("ICE restart təklifi qəbul edilmədi:", error);
+        }
+    }
+
 
     function ensureAudioTransceiver() {
 
@@ -832,7 +972,7 @@ $(document).ready(function () {
 
             }
 
-            if (!peerConnection && !createPeerConnection()) {
+            if (!peerConnection && !(await createPeerConnection())) {
 
                 stream.getTracks().forEach(function (track) {
                     track.stop();
@@ -944,6 +1084,7 @@ $(document).ready(function () {
             updateMicrophoneButton();
 
             updateSpeakerButton();
+            updateMicrophoneDeviceButton();
 
             return true;
 
@@ -1115,6 +1256,9 @@ $(document).ready(function () {
         }
 
         callConversationId = getCurrentConversationId();
+        callId = window.crypto && typeof window.crypto.randomUUID === "function"
+            ? window.crypto.randomUUID()
+            : "call-" + Date.now() + "-" + Math.random().toString(36).slice(2);
 
         if (!callConversationId) {
 
@@ -1129,13 +1273,29 @@ $(document).ready(function () {
         isCallInitiator = true;
 
         callStartedAt = null;
-        callHistorySaved = false;
 
         isRemoteDescriptionSet = false;
 
         pendingIceCandidates = [];
 
         callState = "calling";
+        ringDeadline();
+
+        if (nativeCallKit) {
+            try {
+                await nativeCallKit.startOutgoingCall({
+                    callId: callId,
+                    conversationId: String(callConversationId),
+                    userId: String(user.id),
+                    name: user.name
+                });
+            } catch (error) {
+                console.warn("CallKit outgoing call UI açıla bilmədi:", error);
+                $callStatus.text("iOS zəng interfeysi açıla bilmədi.");
+                resetCall(false);
+                return;
+            }
+        }
 
         setCallAudioMode();
 
@@ -1176,8 +1336,9 @@ $(document).ready(function () {
         updateMicrophoneButton();
 
         updateSpeakerButton();
+        updateMicrophoneDeviceButton();
 
-        if (!createPeerConnection()) {
+        if (!(await createPeerConnection())) {
 
             resetCall(false);
 
@@ -1271,6 +1432,10 @@ $(document).ready(function () {
 
         if (callState !== "idle") {
 
+            if (callId && data.call_id && String(callId) === String(data.call_id)) {
+                return;
+            }
+
             const previousConversationId = callConversationId;
 
             callConversationId = data.conversation_id;
@@ -1289,17 +1454,24 @@ $(document).ready(function () {
 
         callTargetUserId = data.from_user_id;
         callConversationId = data.conversation_id;
+        callId = data.call_id || ("call-" + data.conversation_id + "-" + data.from_user_id);
 
         isCallInitiator = false;
 
         callStartedAt = null;
-        callHistorySaved = false;
 
         isRemoteDescriptionSet = false;
 
         pendingIceCandidates = [];
 
         callState = "incoming";
+        ringDeadline();
+
+        if (Array.isArray(data.candidates)) {
+            pendingIceCandidates = data.candidates.filter(function (candidate) {
+                return candidate && typeof candidate.candidate === "string" && candidate.candidate.length <= 4096;
+            }).slice(0, 64);
+        }
 
         isMuted = true;
 
@@ -1317,7 +1489,7 @@ $(document).ready(function () {
 
         stopCallTimer();
 
-        $callUserName.text("Gələn zəng");
+        $callUserName.text(data.caller_name || "Gələn zəng");
         $callUserAvatar.find("span").text("U");
 
         $callStatus.text("Gələn səsli zəng...");
@@ -1339,8 +1511,9 @@ $(document).ready(function () {
         updateMicrophoneButton();
 
         updateSpeakerButton();
+        updateMicrophoneDeviceButton();
 
-        if (!createPeerConnection()) {
+        if (!(await createPeerConnection())) {
 
             resetCall(false);
 
@@ -1358,6 +1531,8 @@ $(document).ready(function () {
 
             await flushPendingIceCandidates();
 
+            applyPendingNativeCallAction(data);
+
         } catch (error) {
 
             console.error("Gələn zəng təklifi qəbul edilmədi:", error);
@@ -1366,6 +1541,50 @@ $(document).ready(function () {
 
         }
 
+    }
+
+
+    function applyPendingNativeCallAction(offer) {
+        let pending;
+        try {
+            pending = JSON.parse(sessionStorage.getItem("dmsPendingNativeCallAction") || "null");
+        } catch (error) {
+            pending = null;
+        }
+        if (!pending || String(pending.conversation_id) !== String(offer.conversation_id)) {
+            return;
+        }
+        if (pending.call_id && offer.call_id && String(pending.call_id) !== String(offer.call_id)) {
+            return;
+        }
+        if (pending.from_user_id && String(pending.from_user_id) !== String(offer.from_user_id)) {
+            return;
+        }
+        sessionStorage.removeItem("dmsPendingNativeCallAction");
+        if (pending.action === "accept") {
+            window.setTimeout(acceptCall, 0);
+        } else if (pending.action === "reject") {
+            window.setTimeout(rejectCall, 0);
+        }
+    }
+
+
+    function handleNativeCallAction(event) {
+        const action = event && event.detail;
+        if (!action || callState === "idle" ||
+            String(action.conversation_id) !== String(callConversationId) ||
+            (action.call_id && callId && String(action.call_id) !== String(callId))) {
+            return;
+        }
+        sessionStorage.removeItem("dmsPendingNativeCallAction");
+        event.preventDefault();
+        if (action.action === "accept") {
+            acceptCall();
+        } else if (action.action === "reject") {
+            rejectCall();
+        } else if (action.action === "end") {
+            endCall();
+        }
     }
 
 
@@ -1382,6 +1601,9 @@ $(document).ready(function () {
             return;
         }
 
+        if (nativeCallAudio && callId) {
+            nativeCallAudio.dismissIncomingCall({callId}).catch(()=>{});
+        }
         setCallAudioMode();
 
         $acceptCallButton.prop("disabled", true);
@@ -1568,6 +1790,10 @@ $(document).ready(function () {
             return;
         }
 
+        if (data.type === "call_taken" && callId === data.call_id && callState === "incoming") {
+            resetCall(false);
+            return;
+        }
         if (data.type === "call_offer") {
 
             await handleCallOffer(data);
@@ -1579,12 +1805,33 @@ $(document).ready(function () {
         if (
             !callTargetUserId ||
             String(data.from_user_id) !== String(callTargetUserId) ||
-            String(data.conversation_id) !== String(callConversationId)
+            String(data.conversation_id) !== String(callConversationId) ||
+            (callId && data.call_id && String(data.call_id) !== String(callId))
         ) {
             return;
         }
 
         switch (data.type) {
+
+            case "ice_restart_offer":
+
+                await handleIceRestartOffer(data);
+
+                break;
+
+            case "ice_restart_answer":
+
+                if (peerConnection && data.description) {
+                    try {
+                        await peerConnection.setRemoteDescription(
+                            new RTCSessionDescription(data.description)
+                        );
+                    } catch (error) {
+                        console.warn("ICE restart cavabı tətbiq edilmədi:", error);
+                    }
+                }
+
+                break;
 
             case "call_answer":
 
@@ -1736,7 +1983,7 @@ $(document).ready(function () {
     // SWITCH MICROPHONE
     // ==========================================
 
-    async function toggleSpeaker() {
+    async function toggleMicrophoneDevice() {
 
         if (
             callState !== "active" &&
@@ -1769,7 +2016,7 @@ $(document).ready(function () {
 
         isSwitchingMicrophone = true;
 
-        $toggleSpeakerButton.prop("disabled", true);
+        $toggleMicrophoneDeviceButton.prop("disabled", true);
 
         let newStream = null;
 
@@ -2049,7 +2296,7 @@ $(document).ready(function () {
 
             }
 
-            updateSpeakerButton();
+            updateMicrophoneDeviceButton();
 
             updateMicrophoneButton();
 
@@ -2104,10 +2351,76 @@ $(document).ready(function () {
 
             isSwitchingMicrophone = false;
 
-            $toggleSpeakerButton.prop("disabled", false);
+                $toggleMicrophoneDeviceButton.prop("disabled", false);
 
         }
 
+    }
+
+
+    async function toggleSpeaker() {
+        if (nativeCallAudio) {
+            try {
+                if (isSpeakerOutput) {
+                    await nativeCallAudio.useSystemRoute();
+                    isSpeakerOutput = false;
+                } else {
+                    const result = await nativeCallAudio.listDevices();
+                    const speaker = (result.devices || []).find(function (device) {
+                        return Number(device.type) === 2;
+                    });
+                    if (!speaker) {
+                        $callStatus.text("Android xarici dinamiki tapmadı.");
+                        return;
+                    }
+                    await nativeCallAudio.setRoute({ deviceId: speaker.id });
+                    isSpeakerOutput = true;
+                }
+                updateSpeakerButton();
+                await updateNativeAudioRoutes();
+            } catch (error) {
+                console.warn("Android səs çıxışı dəyişdirilmədi:", error);
+                $callStatus.text("Android səs çıxışını dəyişmək mümkün olmadı.");
+            }
+            return;
+        }
+        if (nativeCallKit) {
+            try {
+                isSpeakerOutput = !isSpeakerOutput;
+                await nativeCallKit.setSpeakerEnabled({ enabled: isSpeakerOutput });
+                updateSpeakerButton();
+            } catch (error) {
+                isSpeakerOutput = !isSpeakerOutput;
+                console.warn("iOS səs çıxışı dəyişdirilmədi:", error);
+                $callStatus.text("iOS səs çıxışını dəyişmək mümkün olmadı.");
+            }
+            return;
+        }
+        if (!remoteAudioElement || typeof remoteAudioElement.setSinkId !== "function") {
+            $callStatus.text("Bu cihazda brauzer səviyyəli səs çıxışı seçimi yoxdur.");
+            return;
+        }
+        try {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            const outputs = devices.filter(function (device) {
+                return device.kind === "audiooutput" && device.deviceId;
+            });
+            const alternative = outputs.find(function (device) {
+                return device.deviceId !== "default" && device.deviceId !== "communications";
+            });
+            if (!isSpeakerOutput && !alternative) {
+                $callStatus.text("Brauzer alternativ səs çıxışı təqdim etmir.");
+                return;
+            }
+            const sinkId = isSpeakerOutput ? "default" : alternative.deviceId;
+            await remoteAudioElement.setSinkId(sinkId);
+            isSpeakerOutput = !isSpeakerOutput;
+            updateSpeakerButton();
+            $callStatus.text(isSpeakerOutput ? "Alternativ səs çıxışı aktivdir" : "Sistem səs çıxışı aktivdir");
+        } catch (error) {
+            console.warn("Səs çıxışı dəyişdirilmədi:", error);
+            $callStatus.text("Səs çıxışını dəyişmək mümkün olmadı.");
+        }
     }
 
 
@@ -2116,6 +2429,7 @@ $(document).ready(function () {
     // ==========================================
 
     function startCallTimer() {
+        clearTimeout(ringTimer);
 
         if (callTimer !== null) {
             return;
@@ -2142,7 +2456,7 @@ $(document).ready(function () {
 
             }
 
-            callSeconds++;
+            callSeconds = Math.floor((Date.now() - callStartedAt) / 1000);
 
             const minutes = String(
                 Math.floor(callSeconds / 60)
@@ -2175,67 +2489,32 @@ $(document).ready(function () {
 
     }
 
-    function saveCallHistory() {
-
-        if (
-            !isCallInitiator ||
-            !callStartedAt ||
-            callHistorySaved ||
-            !callConversationId
-        ) {
-            return;
-        }
-
-        const duration = Math.floor(
-            (Date.now() - callStartedAt) / 1000
-        );
-
-        if (duration <= 0) {
-            return;
-        }
-
-        callHistorySaved = true;
-
-        apiRequest({
-            url: API_URL + "/api/conversations/" +
-                callConversationId + "/calls/create/",
-
-            type: "POST",
-            contentType: "application/json",
-
-            data: JSON.stringify({
-                call_duration: duration
-            })
-
-        })
-            .done(function (response) {
-
-                console.log("Zəng tarixçəsi yadda saxlanıldı:", response);
-
-            })
-            .fail(function (xhr) {
-
-                console.error(
-                    "Zəng tarixçəsi yadda saxlanılmadı:",
-                    xhr.responseText
-                );
-
-            });
-
-    }
-
-
-    // ==========================================
-    // RESET CALL
-    // ==========================================
-
     function resetCall(sendEndSignal) {
+        clearTimeout(ringTimer);
 
         if (isEndingCall) {
             return;
         }
 
-        saveCallHistory();
+        const endedCallId = callId;
+        if (nativeCallAudio) {
+            nativeCallAudio.endCallAudio().catch(function (error) {
+                console.warn("Android zəng səs rejimi bağlanmadı:", error);
+            });
+            if (endedCallId) {
+                nativeCallAudio.dismissIncomingCall({ callId: endedCallId }).catch(function () {});
+            }
+        }
+        if (nativeCallKit) {
+            nativeCallKit.endCallAudio().catch(function (error) {
+                console.warn("iOS zəng audio sessiyası bağlanmadı:", error);
+            });
+            if (endedCallId) {
+                nativeCallKit.reportCallEnded({ callId: endedCallId }).catch(function (error) {
+                    console.warn("CallKit zəngi bağlaya bilmədi:", error);
+                });
+            }
+        }
 
         isEndingCall = true;
 
@@ -2282,9 +2561,15 @@ $(document).ready(function () {
         remoteAudioStream = null;
 
         pendingIceCandidates = [];
+        iceRestartAttempts = 0;
+        if (iceRestartTimer) {
+            clearTimeout(iceRestartTimer);
+            iceRestartTimer = null;
+        }
 
         callTargetUserId = null;
         callConversationId = null;
+        callId = null;
 
         isCallInitiator = false;
 
@@ -2307,14 +2592,15 @@ $(document).ready(function () {
         callSeconds = 0;
 
         callStartedAt = null;
-        callHistorySaved = false;
 
         updateMicrophoneButton();
 
         updateSpeakerButton();
+        updateMicrophoneDeviceButton();
 
         $toggleMuteButton.prop("disabled", false);
         $toggleSpeakerButton.prop("disabled", false);
+        $toggleMicrophoneDeviceButton.prop("disabled", false);
 
         $acceptCallButton.prop("disabled", false);
 
@@ -2330,6 +2616,8 @@ $(document).ready(function () {
         $callActiveActions
             .prop("hidden", true)
             .hide();
+
+        $nativeAudioRouteSelect.prop("hidden", true).empty();
 
         $callDuration
             .text("00:00")
@@ -2392,6 +2680,30 @@ $(document).ready(function () {
 
     });
 
+    $toggleMicrophoneDeviceButton.on("click", function () {
+        toggleMicrophoneDevice();
+    });
+
+    $nativeAudioRouteSelect.on("change", function () {
+        if (!nativeCallAudio) return;
+        const value = $(this).val();
+        const routeRequest = value === "system"
+            ? nativeCallAudio.useSystemRoute()
+            : nativeCallAudio.listDevices().then(async function (result) {
+                const selected = (result.devices || []).find(function (device) {
+                    return String(device.id) === String(value);
+                });
+                if (selected && [7, 26, 27, 30].includes(Number(selected.type))) {
+                    await nativeCallAudio.requestBluetoothPermission();
+                }
+                return nativeCallAudio.setRoute({ deviceId: Number(value) });
+            });
+        routeRequest.then(updateNativeAudioRoutes).catch(function (error) {
+            console.warn("Native audio route seçilmədi:", error);
+            updateNativeAudioRoutes();
+        });
+    });
+
 
     // ==========================================
     // RECEIVE CALL SIGNALS
@@ -2401,6 +2713,8 @@ $(document).ready(function () {
         "dms:call-signal",
         handleCallSignal
     );
+
+    window.addEventListener("dms:native-call-action", handleNativeCallAction);
 
 
     // ==========================================

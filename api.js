@@ -1,132 +1,85 @@
 const API_URL = "https://dms-be-fr6n.onrender.com";
 
-
-// =========================
-// API REQUEST
-// =========================
-
-function apiRequest(options) {
-
-    options.headers = options.headers || {};
-
-    const token = localStorage.getItem("accessToken");
-
-    if (token) {
-        options.headers["Authorization"] = "Bearer " + token;
+// Session storage is the default in the browser. Persistent credentials are opt-in.
+let authStore = sessionStorage.getItem("accessToken") ? sessionStorage : localStorage;
+const credentialKeys = ["accessToken","refreshToken","currentUser"];
+function startSession(pair, remember) {
+    authStore = remember || window.Capacitor?.isNativePlatform() ? localStorage : sessionStorage;
+    for (const key of credentialKeys) {
+        sessionStorage.removeItem(key);
+        localStorage.removeItem(key);
     }
+    authStore.setItem("accessToken",pair.access);
+    authStore.setItem("refreshToken",pair.refresh);
+    authStore.setItem("currentUser",JSON.stringify(pair.user));
+}
+let refreshing, loggingOut;
+function refreshSession() {
+    if (refreshing) return refreshing;
+    const refresh = authStore.getItem("refreshToken");
+    if (!refresh) {
+        clearSession();
+        return $.Deferred().reject({status:401}).promise();
+    }
+    refreshing = $.ajax({
+        url: API_URL+"/api/token/refresh/", type:"POST", contentType:"application/json",
+        data:JSON.stringify({refresh}), timeout:12000
+    }).then(result => {
+        if (authStore.getItem("refreshToken") !== refresh) return $.Deferred().reject().promise();
+        authStore.setItem("accessToken",result.access);
+        return result.access;
+    }, xhr => {
+        if ([400,401,403].includes(xhr.status) && authStore.getItem("refreshToken") === refresh) clearSession();
+        return $.Deferred().reject(xhr).promise();
+    }).always(()=>{refreshing=null;});
+    return refreshing;
+}
 
-    return $.ajax(options).then(null, function (xhr) {
-
-        if (xhr.status !== 401) {
-            return $.Deferred().reject(xhr).promise();
-        }
-
-        const refreshToken = localStorage.getItem("refreshToken");
-
-        if (!refreshToken) {
-            logoutUser();
-            return $.Deferred().reject(xhr).promise();
-        }
-
-        return $.ajax({
-
-            url: API_URL + "/api/token/refresh/",
-            type: "POST",
-            contentType: "application/json",
-
-            data: JSON.stringify({
-                refresh: refreshToken
-            })
-
-        }).then(function (response) {
-
-            localStorage.setItem("accessToken", response.access);
-
-            options.headers["Authorization"] =
-                "Bearer " + response.access;
-
-            // İlkin sorğunu yeni tokenlə təkrar göndər.
-            return $.ajax(options);
-
-        }, function (refreshError) {
-
-            logoutUser();
-
-            return $.Deferred().reject(refreshError).promise();
-
-        });
-
+function apiRequest({success,error,...options}) {
+    if (new URL(options.url,location.href).origin !== API_URL) throw new Error("Invalid API origin");
+    const request = token => $.ajax({...options, timeout:20000,
+        headers:{...options.headers,Authorization:"Bearer "+token}});
+    const token = authStore.getItem("accessToken");
+    const session = authStore.getItem("refreshToken");
+    const result = request(token).then(null,xhr=>{
+        if (xhr.status!==401) return $.Deferred().reject(xhr).promise();
+        const current = authStore.getItem("accessToken");
+        if (!session || session !== authStore.getItem("refreshToken")) return $.Deferred().reject(xhr).promise();
+        if (token !== current && current) return request(current);
+        return refreshSession().then(request);
     });
-
+    return result.done(success).fail(error);
 }
 
-// ==========================================
-// SAVE CALL HISTORY
-// ==========================================
-
-function saveCallHistory() {
-
-    if (
-        !isCallInitiator ||
-        !callStartedAt ||
-        callHistorySaved ||
-        !callConversationId
-    ) {
-        return;
-    }
-
-    const duration = Math.floor(
-        (Date.now() - callStartedAt) / 1000
-    );
-
-    if (duration <= 0) {
-        return;
-    }
-
-    callHistorySaved = true;
-
-    apiRequest({
-        url: API_URL + "/api/conversations/" +
-            callConversationId + "/calls/create/",
-
-        type: "POST",
-
-        contentType: "application/json",
-
-        data: JSON.stringify({
-            call_duration: duration
-        })
-
-    })
-        .done(function (response) {
-
-            console.log("Zəng tarixçəsi yadda saxlanıldı:", response);
-
-        })
-        .fail(function (xhr) {
-
-            callHistorySaved = false;
-
-            console.error(
-                "Zəng tarixçəsi yadda saxlanılmadı:",
-                xhr.responseText
-            );
-
-        });
-
+function clearSession() {
+    window.DMSNotifications?.syncAndroidState(false).catch(()=>{});
+    const id = JSON.parse(authStore.getItem("currentUser") || "{}")?.id;
+    for (const key of credentialKeys) authStore.removeItem(key);
+    for (const key of ["dmsCurrentPage","dmsEmployees","dmsConversations",
+        "dmsEmployees:"+id,"dmsConversations:"+id,"dmsPushEnabled"]) localStorage.removeItem(key);
+    sessionStorage.removeItem("dmsPendingNativeCallAction");
+    location.replace("./index.html");
 }
-
-
-// =========================
-// LOGOUT
-// =========================
-
-function logoutUser() {
-
-    localStorage.removeItem("accessToken");
-    localStorage.removeItem("refreshToken");
-    localStorage.removeItem("currentUser");
-    localStorage.removeItem("dmsCurrentPage");
-
-    window.location.href = "./index.html";
+async function logoutUser() {
+    if (loggingOut) return;
+    loggingOut = true;
+    const refresh = authStore.getItem("refreshToken");
+    try {
+        if (window.DMSNotifications && localStorage.getItem("dmsPushEnabled")==="1") await window.DMSNotifications.disable();
+    } catch { /* The logout endpoint also revokes this installation. */ }
+    try {
+        await apiRequest({url:API_URL+"/api/logout/",type:"POST",contentType:"application/json",
+            data:JSON.stringify({refresh,device_id:localStorage.getItem("dmsDeviceId")})});
+    } catch { /* Always clear local credentials even offline. */ }
+    clearSession();
+}
+window.addEventListener("storage",e=>{
+    if (authStore === localStorage && e.key==="currentUser" && e.oldValue !== e.newValue) location.reload();
+});
+function renewSocketSession(token) {
+    if (token !== authStore.getItem("accessToken")) return;
+    try {
+        const body = JSON.parse(atob(token.split(".")[1].replace(/-/g,"+").replace(/_/g,"/")));
+        if (body.exp * 1000 < Date.now()+15000) refreshSession();
+    } catch { refreshSession(); }
 }

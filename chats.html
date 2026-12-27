@@ -3,19 +3,23 @@
 
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; connect-src 'self' https://dms-be-fr6n.onrender.com wss://dms-be-fr6n.onrender.com; object-src 'none'; base-uri 'none'; form-action 'self'">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
     <title>DMS</title>
+    <link rel="manifest" href="manifest.webmanifest">
     <link rel="icon" href="Assets/DMS.png">
 
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
+    <link rel="stylesheet" href="vendor/css/all.min.css">
 
     <link rel="stylesheet" href="reset.css">
     <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="interface.css">
 
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
+    <script src="vendor/jquery.min.js"></script>
 
     <script src="api.js" defer></script>
+    <script src="notifications.js" defer></script>
     <script src="translation.js" defer></script>
     <script src="dark-mode.js" defer></script>
     <script src="chats.js" defer></script>
@@ -134,7 +138,7 @@
 
             <!-- CHAT LIST -->
 
-            <section class="chat-list" id="chatList">
+            <section class="chat-list" id="chatList" aria-busy="true">
 
             </section>
 
@@ -383,6 +387,12 @@
                     </button>
 
 
+                    <div id="pushSettings" hidden>
+                        <button type="button" id="pushNotificationsButton" aria-pressed="false">Bu cihazda bildirişləri aktiv et</button>
+                        <label class="notification-preference"><input id="messagePushPreference" type="checkbox">Mesaj bildirişləri</label>
+                        <label class="notification-preference"><input id="callPushPreference" type="checkbox">Zəng bildirişləri</label>
+                        <label class="notification-preference"><input id="previewPreference" type="checkbox">Bildirişdə mesaj mətnini göstər</label>
+                    </div>
                     <button class="profile-action" type="button" id="privacyButton">
 
                         <div class="action-icon">
@@ -635,7 +645,11 @@
                     <i class="fa-solid fa-microphone-slash"></i>
                 </button>
 
-                <button class="call-action-button" id="toggleSpeakerButton" type="button"
+                <select id="nativeAudioRouteSelect" class="native-audio-route" aria-label="Səs çıxışı" hidden></select>
+                    <button class="call-action-button" id="toggleMicrophoneDeviceButton" type="button" aria-label="Mikrofon qurğusu">
+                        <i class="fa-solid fa-microphone"></i>
+                    </button>
+                    <button class="call-action-button" id="toggleSpeakerButton" type="button"
                     aria-label="Səs çıxışını dəyiş" aria-pressed="false">
                     <i class="fa-solid fa-volume-high"></i>
                 </button>

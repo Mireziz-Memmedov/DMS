@@ -1,4 +1,6 @@
 $(document).ready(function () {
+    const accountId = JSON.parse(authStore.getItem("currentUser") || "{}")?.id;
+    if (!accountId || !authStore.getItem("accessToken")) return clearSession();
 
 
     // =========================
@@ -9,7 +11,7 @@ $(document).ready(function () {
 
         const cachedEmployees =
             JSON.parse(
-                localStorage.getItem("dmsEmployees")
+                localStorage.getItem("dmsEmployees:" + accountId)
             ) || null;
 
 
@@ -39,7 +41,7 @@ $(document).ready(function () {
 
                 // Cache yenilə
                 localStorage.setItem(
-                    "dmsEmployees",
+                    "dmsEmployees:" + accountId,
                     JSON.stringify(employees)
                 );
 
@@ -54,7 +56,7 @@ $(document).ready(function () {
 
                 console.log(
                     "Əməkdaşlar yüklənmədi:",
-                    xhr.responseText
+                    xhr.status
                 );
 
             }
@@ -75,15 +77,14 @@ $(document).ready(function () {
 
         const currentUser =
             JSON.parse(
-                localStorage.getItem(
-                    "currentUser"
+                authStore.getItem("currentUser"
                 )
             ) || null;
 
         employees.sort(function (a, b) {
 
             const currentUser = JSON.parse(
-                localStorage.getItem("currentUser")
+                authStore.getItem("currentUser")
             );
 
             const aIsMe = currentUser &&
@@ -191,11 +192,16 @@ $(document).ready(function () {
     // LOAD CONVERSATIONS
     // =========================
 
+    let conversationsRequest, conversationsDirty = false, listRendered = false;
     function loadConversations() {
+        if (conversationsRequest) {
+            conversationsDirty = true;
+            return conversationsRequest;
+        }
 
         const cachedConversations =
             JSON.parse(
-                localStorage.getItem("dmsConversations")
+                localStorage.getItem("dmsConversations:" + accountId)
             ) || null;
 
 
@@ -203,7 +209,8 @@ $(document).ready(function () {
         // SHOW CACHE FIRST
         // =========================
 
-        if (cachedConversations) {
+        if (!listRendered && cachedConversations) {
+            listRendered = true;
 
             renderConversations(
                 cachedConversations
@@ -216,16 +223,19 @@ $(document).ready(function () {
         // GET FRESH DATA
         // =========================
 
-        apiRequest({
+        conversationsRequest = apiRequest({
 
             url: API_URL + "/api/conversations/",
             type: "GET",
 
             success: function (conversations) {
+                listRendered = true;
+                $("#chatList").attr("aria-busy","false");
+                if (JSON.stringify(conversations) === JSON.stringify(cachedConversations) && $("#chatList").children().length) return;
 
                 // Cache yenilə
                 localStorage.setItem(
-                    "dmsConversations",
+                    "dmsConversations:" + accountId,
                     JSON.stringify(conversations)
                 );
 
@@ -240,12 +250,19 @@ $(document).ready(function () {
 
                 console.log(
                     "Söhbətlər yüklənmədi:",
-                    xhr.responseText
+                    xhr.status
                 );
 
             }
 
+        }).always(() => {
+            conversationsRequest = null;
+            if (conversationsDirty) {
+                conversationsDirty = false;
+                loadConversations();
+            }
         });
+        return conversationsRequest;
 
     }
 
@@ -270,7 +287,7 @@ $(document).ready(function () {
 
         const currentUser =
             JSON.parse(
-                localStorage.getItem("currentUser")
+                authStore.getItem("currentUser")
             ) || null;
 
 
@@ -418,7 +435,7 @@ $(document).ready(function () {
 
             } else {
 
-                lastMessage.text("Söhbət yoxdur");
+                lastMessage.text(conversation.last_message.deleted_for_everyone ? translations[currentLanguage]["message.deleted"] : "—");
 
             }
 
@@ -458,6 +475,11 @@ $(document).ready(function () {
             top.append(time);
 
             bottom.append(lastMessage);
+            if (conversation.unread_count) $("<span>").addClass("unread-count").text(conversation.unread_count).appendTo(bottom);
+            if (conversation.is_muted) $("<i>").addClass("fa-solid fa-bell-slash").appendTo(top);
+            chatItem.attr({tabindex:0,role:"link"}).on("keydown", e => {
+                if (e.key === "Enter") chatItem.trigger("click");
+            });
 
             content.append(top);
             content.append(bottom);
@@ -861,7 +883,7 @@ $(document).ready(function () {
         const userId = $(this).attr("data-user-id");
 
         const currentUser = JSON.parse(
-            localStorage.getItem("currentUser")
+            authStore.getItem("currentUser")
         ) || null;
 
         if (!userId || !currentUser) {
@@ -914,7 +936,7 @@ $(document).ready(function () {
 
                     console.error(
                         "Söhbət yaradıla bilmədi:",
-                        xhr.responseText
+                        xhr.status
                     );
 
                 }
@@ -981,7 +1003,7 @@ $(document).ready(function () {
 
                     console.error(
                         "Söhbətlər yüklənmədi:",
-                        xhr.responseText
+                        xhr.status
                     );
 
                 }
@@ -1037,8 +1059,7 @@ $(document).ready(function () {
 
         const currentUser =
             JSON.parse(
-                localStorage.getItem(
-                    "currentUser"
+                authStore.getItem("currentUser"
                 )
             ) || null;
 
@@ -1109,7 +1130,7 @@ $(document).ready(function () {
             const file =
                 this.files[0];
 
-            if (!file) {
+            if (!file || file.size > 2 * 1024 * 1024 || !["image/png","image/jpeg","image/webp"].includes(file.type)) {
                 return;
             }
 
@@ -1148,7 +1169,7 @@ $(document).ready(function () {
         "click",
         function () {
 
-            alert("Bildirişlər bölməsi");
+            $("#pushSettings").prop("hidden", !$("#pushSettings").prop("hidden"));
 
         }
     );
@@ -1158,7 +1179,8 @@ $(document).ready(function () {
         "click",
         function () {
 
-            alert("Məxfilik bölməsi");
+            $("#pushSettings").prop("hidden",false);
+            $("#previewPreference").trigger("focus");
 
         }
     );
@@ -1168,7 +1190,7 @@ $(document).ready(function () {
         "click",
         function () {
 
-            alert("Təhlükəsizlik bölməsi");
+            $("#logoutButton").trigger("focus");
 
         }
     );
@@ -1192,6 +1214,14 @@ $(document).ready(function () {
     // INITIAL PAGE
     // =========================
 
+    let refreshTimer;
+    window.addEventListener("dms:inbox", () => {
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(loadConversations, 150);
+    });
+    document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) loadConversations();
+    });
     const savedPage =
         localStorage.getItem(
             "dmsCurrentPage"

@@ -4,19 +4,23 @@
 
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; media-src 'self' blob:; connect-src 'self' https://dms-be-fr6n.onrender.com wss://dms-be-fr6n.onrender.com; object-src 'none'; base-uri 'none'; form-action 'self'">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
     <title>DMS | Yazışma</title>
+    <link rel="manifest" href="manifest.webmanifest">
     <link rel="icon" href="Assets/DMS.png">
 
-    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.7.2/css/all.min.css">
+    <link rel="stylesheet" href="vendor/css/all.min.css">
 
     <link rel="stylesheet" href="reset.css">
     <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="interface.css">
 
-    <script src="https://cdnjs.cloudflare.com/ajax/libs/jquery/3.7.1/jquery.min.js"></script>
+    <script src="vendor/jquery.min.js"></script>
 
     <script src="api.js" defer></script>
+    <script src="notifications.js" defer></script>
     <script src="translation.js" defer></script>
     <script src="dark-mode.js" defer></script>
     <script src="chat.js" defer></script>
@@ -115,7 +119,7 @@
              MESSAGES
         ========================== -->
 
-        <section class="messages-area" id="messagesArea">
+        <section class="messages-area" id="messagesArea" aria-busy="true">
         </section>
 
         <button id="newMessageButton" class="new-message-button" type="button" aria-label="Yeni mesajlara keç">
@@ -126,12 +130,32 @@
 
         </button>
 
+        <div id="messageContextMenu" class="message-context-menu" role="menu" hidden>
+            <button type="button" role="menuitem" data-message-action="reply" data-i18n="message.reply">Cavabla</button>
+            <button type="button" role="menuitem" data-message-action="copy" data-i18n="message.copy">Kopyala</button>
+            <button type="button" role="menuitem" data-message-action="forward" data-i18n="message.forward">Yönləndir</button>
+            <button type="button" role="menuitem" data-message-action="edit" data-i18n="message.edit">Redaktə et</button>
+            <button type="button" role="menuitem" data-message-action="react" data-i18n="message.react">Reaksiya</button>
+            <button type="button" role="menuitem" data-message-action="info" data-i18n="message.info">Məlumat</button>
+            <button type="button" role="menuitem" data-message-action="delete-me" data-i18n="message.deleteMe">Özüm üçün sil</button>
+            <button type="button" role="menuitem" data-message-action="delete-everyone" data-i18n="message.deleteEveryone">Hamı üçün sil</button>
+        </div>
+
 
         <!-- =========================
              MESSAGE INPUT
         ========================== -->
 
+        <dialog id="actionDialog" aria-labelledby="actionTitle">
+            <header><h2 id="actionTitle"></h2><button id="closeAction" aria-label="Bağla">×</button></header>
+            <div id="actionPanel"></div>
+        </dialog>
         <footer class="message-input-area">
+
+            <div id="replyComposer" class="reply-composer" hidden>
+                <span id="replyComposerText"></span>
+                <button id="cancelReplyButton" type="button" aria-label="Cavabı ləğv et">×</button>
+            </div>
 
             <div class="message-input-wrapper">
 
@@ -145,7 +169,7 @@
 
                 <!-- Input -->
 
-                <textarea id="messageInput" rows="1" placeholder="Mesaj yaz..." autocomplete="off"></textarea>
+                <textarea id="messageInput" maxlength="10000" rows="1" placeholder="Mesaj yaz..." autocomplete="off"></textarea>
 
 
                 <!-- Emoji -->
@@ -273,7 +297,7 @@
                 <i class="fa-regular fa-trash-can"></i>
 
                 <span>
-                    Söhbəti təmizlə
+                    Söhbəti siyahımdan gizlət
                 </span>
 
             </button>
@@ -394,6 +418,10 @@
 
 
                     <!-- Speaker -->
+                    <select id="nativeAudioRouteSelect" class="native-audio-route" aria-label="Səs çıxışı" hidden></select>
+                    <button class="call-action-button" id="toggleMicrophoneDeviceButton" type="button" aria-label="Mikrofon qurğusu">
+                        <i class="fa-solid fa-microphone"></i>
+                    </button>
                     <button class="call-action-button" id="toggleSpeakerButton" type="button"
                         aria-label="Səs çıxışını dəyiş" aria-pressed="false">
                         <i class="fa-solid fa-volume-high"></i>

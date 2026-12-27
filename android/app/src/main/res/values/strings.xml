@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">DMS</string>
+    <string name="title_activity_main">DMS</string>
+    <string name="package_name">az.mireziz.dms</string>
+    <string name="custom_url_scheme">az.mireziz.dms</string>
+</resources>

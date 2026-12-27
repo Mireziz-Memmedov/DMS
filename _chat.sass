@@ -1215,3 +1215,92 @@ body.dark-mode .emoji-item
 
     .message-bubble
         max-width: 65%
+
+// ==========================================
+// MESSAGE ACTIONS
+// ==========================================
+
+.message-context-menu[hidden],
+.reply-composer[hidden]
+    display: none !important
+
+.message-context-menu
+    position: fixed
+    z-index: 1000
+    display: grid
+    min-width: 190px
+    padding: 6px
+    border: 1px solid rgba(100, 116, 139, 0.22)
+    border-radius: 12px
+    background: #fff
+    box-shadow: 0 14px 40px rgba(15, 23, 42, 0.2)
+
+    button
+        border: 0
+        border-radius: 7px
+        padding: 9px 12px
+        background: transparent
+        color: inherit
+        text-align: left
+        cursor: pointer
+
+        &:hover,
+        &:focus-visible
+            background: rgba(100, 116, 139, 0.13)
+            outline: none
+
+    [data-message-action="delete-everyone"]
+        color: #c0392b
+
+.message-row
+    touch-action: pan-y
+
+.message-read.is-read
+    color: #2684ff
+
+.message-reply-preview
+    display: block
+    margin: 0 0 7px
+    padding: 5px 8px
+    border-left: 3px solid #5684e8
+    border-radius: 4px
+    background: rgba(100, 116, 139, 0.1)
+    font-size: 0.82em
+    opacity: 0.85
+    white-space: nowrap
+    overflow: hidden
+    text-overflow: ellipsis
+
+.message-reactions
+    display: flex
+    gap: 4px
+    margin-top: 5px
+
+.message-reaction-chip
+    border: 1px solid rgba(100, 116, 139, 0.22)
+    border-radius: 999px
+    padding: 1px 7px
+    font-size: 0.82em
+
+.reply-composer
+    display: flex
+    align-items: center
+    justify-content: space-between
+    gap: 12px
+    margin: 0 12px 8px
+    padding: 8px 12px
+    border-left: 3px solid #5684e8
+    border-radius: 6px
+    background: rgba(100, 116, 139, 0.1)
+
+    span
+        overflow: hidden
+        text-overflow: ellipsis
+        white-space: nowrap
+
+    button
+        border: 0
+        background: transparent
+        color: inherit
+        font-size: 1.25rem
+        cursor: pointer

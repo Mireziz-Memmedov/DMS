@@ -4,7 +4,7 @@ $(document).ready(function () {
     // CONFIGURATION
     // =========================================================
 
-    const DB_NAME = "DMS_DB";
+    const DB_NAME = "DMS_DB_" + JSON.parse(authStore.getItem("currentUser") || "{}")?.id;
 
     /*
      * Version 8
@@ -29,7 +29,7 @@ $(document).ready(function () {
             .get("conversation");
 
 
-    if (!conversationId) {
+    if (!/^[1-9]\d*$/.test(conversationId) || !authStore.getItem("accessToken")) {
         window.location.href = "chats.html";
         return;
     }
@@ -44,7 +44,7 @@ $(document).ready(function () {
     try {
 
         currentUser = JSON.parse(
-            localStorage.getItem("currentUser")
+            authStore.getItem("currentUser")
         );
 
     } catch (error) {
@@ -220,6 +220,9 @@ $(document).ready(function () {
     let oldestMessageId = null;
 
     let hasMoreMessages = true;
+
+    let replyTargetId = null;
+    let contextMessageId = null;
 
 
     // =========================================================
@@ -651,6 +654,20 @@ $(document).ready(function () {
                 is_read:
                     message.is_read ?? false,
 
+                reply_to:
+                    message.reply_to ?? null,
+
+                forwarded: message.forwarded, delivered_at: message.delivered_at, read_at: message.read_at,
+
+                edited_at:
+                    message.edited_at ?? null,
+
+                deleted_for_everyone:
+                    message.deleted_for_everyone ?? false,
+
+                reactions:
+                    Array.isArray(message.reactions) ? message.reactions : [],
+
                 created_at:
                     message.created_at
 
@@ -721,6 +738,9 @@ $(document).ready(function () {
 
                     content:
                         message.content || "",
+
+                    reply_to:
+                        message.reply_to ?? null,
 
                     created_at:
                         message.created_at ||
@@ -886,6 +906,17 @@ $(document).ready(function () {
     }
 
 
+    function deleteMessageFromDB(messageId) {
+        if (!db || messageId === null || messageId === undefined) return;
+        try {
+            const transaction = db.transaction(MESSAGE_STORE, "readwrite");
+            transaction.objectStore(MESSAGE_STORE).delete(Number(messageId));
+        } catch (error) {
+            console.warn("Mesaj cache-dən silinmədi:", error);
+        }
+    }
+
+
     // =========================================================
     // SAVE CONVERSATION TO INDEXEDDB
     // =========================================================
@@ -1002,14 +1033,14 @@ $(document).ready(function () {
                 );
 
 
-            const messagesRequest =
-                messageStore
-                    .index("conversationId")
-                    .getAll(
-                        String(conversationId)
-                    );
-
-
+            const recent = [];
+            const cursor = messageStore.index("conversationId").openCursor(String(conversationId),"prev");
+            cursor.onsuccess = () => {
+                const item = cursor.result;
+                if (!item || recent.length >= 20) return;
+                recent.push(item.value);
+                item.continue();
+            };
             const pendingRequest =
                 pendingStore
                     .index("conversationId")
@@ -1026,7 +1057,7 @@ $(document).ready(function () {
 
 
                     const cachedMessages =
-                        messagesRequest.result || [];
+                        recent;
 
 
                     const pendingMessages =
@@ -1087,7 +1118,7 @@ $(document).ready(function () {
                         function (message) {
 
                             insertServerMessageInOrder(
-                                message,
+                                {...message,cached:true},
                                 false
                             );
 
@@ -1311,6 +1342,8 @@ $(document).ready(function () {
 
         loadMessages();
 
+        document.addEventListener("visibilitychange", scheduleReceipts);
+
         connectWebSocket();
 
     }
@@ -1328,7 +1361,7 @@ $(document).ready(function () {
             return;
         }
 
-        const currentUser = JSON.parse(localStorage.getItem("currentUser") || "{}");
+        const currentUser = JSON.parse(authStore.getItem("currentUser") || "{}");
 
         let fullName;
 
@@ -1515,6 +1548,8 @@ $(document).ready(function () {
                     }
 
 
+                    $("#muteChatButton").data("muted",conversation.is_muted).find("span")
+                        .text(conversation.is_muted ? "Səsi aç" : "Bildirişləri susdur");
                     let otherUser = null;
 
 
@@ -1555,7 +1590,7 @@ $(document).ready(function () {
 
                     console.warn(
                         "Söhbət API-dən yüklənmədi:",
-                        xhr.responseText
+                        xhr.status
                     );
 
                 }
@@ -1585,6 +1620,7 @@ $(document).ready(function () {
 
             success:
                 function (messages) {
+                    $messagesArea.attr("aria-busy","false");
 
                     if (
                         !Array.isArray(
@@ -1620,9 +1656,16 @@ $(document).ready(function () {
                     let changed = false;
 
 
+                    const pageIds = new Set(serverMessages.map(m => String(m.id)));
+                    if (isInitialLoading) {
+                        for (const [id,m] of liveMessages) {
+                            if (m.cached && !pageIds.has(id)) removeLocal(id);
+                        }
+                    }
                     serverMessages.forEach(
                         function (message) {
 
+                            if (liveMessages.has(String(message.id))) applyUpdate(message);
                             /*
                              * Əvvəl reconciliation.
                              *
@@ -1701,7 +1744,7 @@ $(document).ready(function () {
 
                     console.warn(
                         "Mesajlar API-dən yüklənmədi:",
-                        xhr.responseText
+                        xhr.status
                     );
 
 
@@ -1714,9 +1757,60 @@ $(document).ready(function () {
     }
 
 
-    // =========================================================
-    // CREATE MESSAGE ELEMENT
-    // =========================================================
+    const deviceId = localStorage.getItem("dmsDeviceId") || crypto.randomUUID();
+    localStorage.setItem("dmsDeviceId", deviceId);
+    const acknowledgements = new Map();
+    let receiptTimer;
+    function scheduleReceipts() {
+        clearTimeout(receiptTimer);
+        receiptTimer = setTimeout(function () {
+            const box = $messagesArea[0].getBoundingClientRect();
+            const batches = [[], []];
+            $messagesArea.find(".received:not(.optimistic-message)").each(function () {
+                const id = Number(this.dataset.messageId);
+                const rect = this.getBoundingClientRect();
+                const visible = !document.hidden && rect.height > 0 && rect.bottom > box.top && rect.top < box.bottom;
+                const level = visible ? 2 : 1;
+                if ((acknowledgements.get(id) || 0) >= level) return;
+                batches[level - 1].push(id);
+                acknowledgements.set(id, level);
+            });
+            batches.forEach((ids, index) => {
+                while (ids.length) {
+                    const batch = ids.splice(0, 100);
+                    apiRequest({url: API_URL + "/api/conversations/" + conversationId + "/read/",
+                        type:"POST", contentType:"application/json",
+                        data:JSON.stringify({ids:batch, read:index === 1, device_id:deviceId})
+                    }).fail(() => batch.forEach(id => acknowledgements.delete(id)));
+                }
+            });
+        }, 160);
+    }
+    $messagesArea.on("scroll", scheduleReceipts);
+    const hiddenIds = new Set();
+    function removeLocal(id) {
+        id = String(id);
+        hiddenIds.add(id);
+        $messagesArea.find('[data-message-id="' + id + '"]').remove();
+        renderedMessageIds.delete(id);
+        liveMessages.delete(id);
+        deleteMessageFromDB(id);
+        refreshQuotes(id);
+        if (String(replyTargetId) === id) $("#cancelReplyButton").trigger("click");
+        if (String(contextMessageId) === id) closeMessageContextMenu();
+    }
+    function refreshQuotes(id) {
+        const original = liveMessages.get(String(id));
+        $messagesArea.find('[data-quote="' + id + '"]').text(original?.content || t("deleted"));
+    }
+    function applyUpdate(message) {
+        const id = String(message.id);
+        if (hiddenIds.has(id) || !liveMessages.has(id)) return;
+        liveMessages.set(id, message);
+        $messagesArea.find('[data-message-id="' + id + '"]').replaceWith(createMessageElement(message));
+        saveMessageToDB(message);
+        refreshQuotes(id);
+    }
 
     function createMessageElement(message) {
 
@@ -1793,7 +1887,7 @@ $(document).ready(function () {
                             <time></time>
 
                             ${isSent
-                    ? '<i class="fa-solid fa-check message-read"></i>'
+                    ? '<i class="fa-solid fa-check message-read' + (message.is_read ? ' is-read' : '') + '"></i>'
                     : ''
                 }
 
@@ -1805,6 +1899,26 @@ $(document).ready(function () {
                 `
             );
 
+        $message.find(".message-bubble").attr({tabindex:0, "aria-haspopup":"menu"});
+        if (message.edited_at) $("<small>").text(t("edited")).prependTo($message.find(".message-meta"));
+        if (message.forwarded) $("<small>").text(t("forward")).prependTo($message.find(".message-bubble"));
+        if (message.delivered_at || message.is_read) $message.find(".message-read").removeClass("fa-check").addClass("fa-check-double");
+        if (message.reply_to) {
+            const repliedMessage = liveMessages.get(String(message.reply_to));
+            const replyText = repliedMessage
+                ? repliedMessage.content
+                : "#" + message.reply_to;
+            const $preview = $("<div>").addClass("message-reply-preview").attr("data-quote",message.reply_to).text(replyText || t("deleted"));
+            $message.find(".message-bubble").prepend($preview);
+        }
+
+        if (message.deleted_for_everyone) {
+            const language = window.currentLanguage || "az";
+            const deletedLabel = window.translations?.[language]?.["message.deleted"] || "Bu mesaj silinib";
+            $message.find("p").text(deletedLabel);
+            $message.addClass("deleted-message");
+        }
+
 
         if (isCall) {
 
@@ -1812,7 +1926,7 @@ $(document).ready(function () {
 
             $message
                 .find("p")
-                .text("Səsli zəng");
+                .text(message.content || "Səsli zəng");
 
             $message
                 .find(".message-bubble")
@@ -1823,7 +1937,7 @@ $(document).ready(function () {
                     </div>
                 `);
 
-        } else {
+        } else if (!message.deleted_for_everyone) {
 
             $message
                 .find("p")
@@ -1839,6 +1953,20 @@ $(document).ready(function () {
                     message.created_at
                 )
             );
+
+        if (Array.isArray(message.reactions) && message.reactions.length) {
+            const counts = new Map();
+            message.reactions.forEach(function (reaction) {
+                counts.set(reaction.emoji, (counts.get(reaction.emoji) || 0) + 1);
+            });
+            const $reactions = $("<div>").addClass("message-reactions");
+            counts.forEach(function (count, emoji) {
+                $("<span>").addClass("message-reaction-chip")
+                    .text(emoji + (count > 1 ? " " + count : ""))
+                    .appendTo($reactions);
+            });
+            $message.find(".message-bubble").append($reactions);
+        }
 
 
         return $message;
@@ -1934,6 +2062,8 @@ $(document).ready(function () {
         }
 
 
+        if (hiddenIds.has(messageId)) return false;
+        scheduleReceipts();
         const messageNumericId =
             Number(message.id);
 
@@ -1947,10 +2077,9 @@ $(document).ready(function () {
         let inserted = false;
 
 
-        const $rows =
-            $messagesArea.find(
-                ".message-row"
-            );
+        const tail = $messagesArea[0].lastElementChild;
+        const $rows = tail && Number(tail.dataset.messageId) > messageNumericId
+            ? $messagesArea.find(".message-row") : $();
 
 
         /*
@@ -2099,6 +2228,7 @@ $(document).ready(function () {
          *
          * kimi eyni content-lər qarışmır.
          */
+        if (serverMessage.sender?.id !== currentUser.id) return false;
         const clientId =
             serverMessage.client_id
                 ? String(
@@ -2547,7 +2677,7 @@ $(document).ready(function () {
                 .trim();
 
 
-        if (!message) {
+        if (!message || message.length > 10000) {
             return;
         }
 
@@ -2582,6 +2712,9 @@ $(document).ready(function () {
             client_id:
                 clientId,
 
+            reply_to:
+                replyTargetId,
+
             conversationId:
                 String(
                     conversationId
@@ -2608,6 +2741,9 @@ $(document).ready(function () {
         renderOptimisticMessage(
             optimisticMessage
         );
+
+        replyTargetId = null;
+        $("#replyComposer").prop("hidden", true);
 
 
         /*
@@ -3030,7 +3166,10 @@ $(document).ready(function () {
                                 ),
 
                             client_id:
-                                clientId
+                                clientId,
+
+                            reply_to:
+                                item.reply_to || null
 
                         })
                     );
@@ -3560,7 +3699,7 @@ $(document).ready(function () {
 
                     console.warn(
                         "Köhnə mesajlar yüklənmədi:",
-                        xhr.responseText
+                        xhr.status
                     );
 
 
@@ -3654,8 +3793,7 @@ $(document).ready(function () {
 
 
         const accessToken =
-            localStorage.getItem(
-                "accessToken"
+            authStore.getItem("accessToken"
             );
 
 
@@ -3666,27 +3804,7 @@ $(document).ready(function () {
         }
 
 
-        const protocol =
-            window.location.protocol ===
-                "https:"
-                ? "wss:"
-                : "ws:";
-
-
-        const wsUrl =
-            protocol +
-            "//" +
-            API_URL.replace(
-                /^https?:\/\//,
-                ""
-            ) +
-            "/ws/chat/" +
-            conversationId +
-            "/?token=" +
-            encodeURIComponent(
-                accessToken
-            );
-
+        const wsUrl = API_URL.replace(/^http/, "ws") + "/ws/chat/" + conversationId + "/";
 
         const generation =
             ++socketGeneration;
@@ -3694,7 +3812,8 @@ $(document).ready(function () {
 
         const newSocket =
             new WebSocket(
-                wsUrl
+                wsUrl,
+                ["dms", "dms-auth." + accessToken]
             );
 
 
@@ -3841,37 +3960,17 @@ $(document).ready(function () {
 
                             }
 
-
-                            // const callSignalTypes = [
-                            //     "call_offer",
-                            //     "call_answer",
-                            //     "ice_candidate",
-                            //     "call_reject",
-                            //     "call_end",
-                            //     "call_busy"
-                            // ];
-
-
-                            // if (
-                            //     callSignalTypes.includes(
-                            //         data.type
-                            //     )
-                            // ) {
-
-                            //     window.dispatchEvent(
-                            //         new CustomEvent(
-                            //             "dms:call-signal",
-                            //             {
-                            //                 detail: data
-                            //             }
-                            //         )
-                            //     );
-
-                            //     return;
-
-                            // }
-
-
+                            if (data.event === "message_hidden") return removeLocal(data.message_id);
+                            if (data.event === "messages_delivered" || data.event === "messages_read") {
+                                for (const id of data.message_ids) {
+                                    const m = liveMessages.get(String(id));
+                                    if (m) applyUpdate({...m, delivered_at:m.delivered_at || data.at,
+                                        is_read:m.is_read || data.event === "messages_read",
+                                        read_at:data.event === "messages_read" ? data.at : m.read_at});
+                                }
+                                return;
+                            }
+                            if (["message_updated","message_deleted"].includes(data.event)) return applyUpdate(data.message);
                             if (!data.message) {
 
                                 return;
@@ -3935,7 +4034,7 @@ $(document).ready(function () {
                                     : null;
 
                             if (
-                                receivedClientId &&
+                                !isIncoming && receivedClientId &&
                                 waitingForAckClientId &&
                                 receivedClientId === waitingForAckClientId
                             ) {
@@ -3988,6 +4087,7 @@ $(document).ready(function () {
 
                     newSocket.onclose =
                         function () {
+                            renewSocketSession(accessToken);
 
                             finish(false);
 
@@ -4260,7 +4360,7 @@ $(document).ready(function () {
 
                 console.warn(
                     "Yeni mesajlar yoxlanılmadı:",
-                    xhr.responseText
+                    xhr.status
                 );
 
             }
@@ -4670,62 +4770,18 @@ $(document).ready(function () {
     // MUTE
     // =========================================================
 
-    $("#muteChatButton").on(
-        "click",
-        function () {
-
-            $("#chatMoreMenu")
-                .removeClass("active");
-
-
-            console.log(
-                "Bildirişlər susduruldu."
-            );
-
-        }
-    );
-
-
-    // =========================================================
-    // CLEAR
-    // =========================================================
-
-    $("#clearChatButton").on(
-        "click",
-        function () {
-
-            $("#chatMoreMenu")
-                .removeClass("active");
-
-
-            console.log(
-                "Söhbəti təmizlə düyməsi."
-            );
-
-        }
-    );
-
-
-    // =========================================================
-    // BLOCK
-    // =========================================================
-
-    $("#blockUserButton").on(
-        "click",
-        function () {
-
-            $("#chatMoreMenu")
-                .removeClass("active");
-
-
-            console.log(
-                "Əməkdaş bloklama düyməsi."
-            );
-
-        }
-    );
-
-
+    $("#muteChatButton").on("click", function () {
+        const btn = $(this);
+        apiRequest({url:API_URL+"/api/conversations/"+conversationId+"/mute/",type:"POST",
+            contentType:"application/json",data:JSON.stringify({muted:!btn.data("muted")})})
+            .done(res=>btn.data("muted", res.is_muted).find("span").text(res.is_muted?"Səsi aç":"Bildirişləri susdur"))
+            .fail(()=>sheet("error"));
+        $("#chatMoreMenu").removeClass("active");
+    });
+    $("#clearChatButton").on("click",function () {
+        apiRequest({url:API_URL+"/api/conversations/"+conversationId+"/hide/",type:"POST"})
+            .done(()=>location.replace("chats.html")).fail(()=>sheet("error"));
+    });
     // =========================================================
     // EMOJI SELECTION
     // =========================================================
@@ -4793,6 +4849,158 @@ $(document).ready(function () {
         }
     );
 
+
+    // =========================================================
+    // MESSAGE CONTEXT ACTIONS
+    // =========================================================
+
+    const $messageContextMenu = $("#messageContextMenu");
+    const actionIcons = ["reply","copy","share","pen","face-smile","circle-info","eye-slash","trash"];
+    $messageContextMenu.find("button").each(function(i) {
+        $("<i aria-hidden=true>").addClass("fa-solid fa-"+actionIcons[i]).prependTo(this);
+    });
+    let longPressTimer = null;
+
+    function closeMessageContextMenu() {
+        $messageContextMenu.prop("hidden", true);
+        contextMessageId = null;
+    }
+
+    function openMessageContextMenu(messageId, x, y) {
+        const message = liveMessages.get(String(messageId));
+        if (!message) return;
+        contextMessageId = String(message.id);
+        const ownMessage = String(message.sender?.id) === String(currentUser?.id);
+        $messageContextMenu.find('[data-message-action="edit"], [data-message-action="delete-everyone"]')
+            .toggle(ownMessage && !message.deleted_for_everyone);
+        $messageContextMenu.find('[data-message-action="reply"], [data-message-action="forward"], [data-message-action="react"]')
+            .toggle(!message.deleted_for_everyone);
+        if (message.message_type === "call" || message.deleted_for_everyone) {
+            $messageContextMenu.find('[data-message-action="edit"],[data-message-action="copy"],[data-message-action="forward"]').hide();
+        }
+        $messageContextMenu.prop("hidden", false);
+        $messageContextMenu.find("button:visible").first().trigger("focus");
+        const menuWidth = $messageContextMenu.outerWidth() || 190;
+        const menuHeight = $messageContextMenu.outerHeight() || 300;
+        $messageContextMenu.css({
+            left: Math.max(8, Math.min(x, window.innerWidth - menuWidth - 8)) + "px",
+            top: Math.max(8, Math.min(y, window.innerHeight - menuHeight - 8)) + "px"
+        });
+    }
+
+    $messagesArea.on("click keydown", ".message-bubble", function (event) {
+        if (event.type === "keydown" && !["Enter", " "].includes(event.key)) return;
+        event.stopPropagation();
+        event.preventDefault();
+        const rect = this.getBoundingClientRect();
+        openMessageContextMenu(this.parentElement.dataset.messageId, event.clientX || rect.left, event.clientY || rect.top);
+    });
+    $messagesArea.on("contextmenu", ".message-row", function (event) {
+        event.preventDefault();
+        openMessageContextMenu($(this).attr("data-message-id"), event.clientX, event.clientY);
+    });
+
+    $messagesArea.on("pointerdown", ".message-row", function (event) {
+        if (event.pointerType !== "touch") return;
+        const row = this;
+        const x = event.clientX;
+        const y = event.clientY;
+        clearTimeout(longPressTimer);
+        longPressTimer = setTimeout(function () {
+            openMessageContextMenu($(row).attr("data-message-id"), x, y);
+        }, 550);
+    });
+
+    $messagesArea.on("pointerup pointercancel pointermove", ".message-row", function () {
+        clearTimeout(longPressTimer);
+    });
+
+    $(document).on("click", function (event) {
+        if (!$(event.target).closest("#messageContextMenu").length) closeMessageContextMenu();
+    });
+
+    const t = key => window.translations[window.currentLanguage]?.["message." + key] || key;
+    const dialog = document.getElementById("actionDialog");
+    const panel = $("#actionPanel");
+    function sheet(key) {
+        panel.empty();
+        $("#actionTitle").text(t(key));
+        if (!dialog.open) dialog.showModal();
+        return panel;
+    }
+    function submitAction(id, action, body) {
+        return apiRequest({url:API_URL + "/api/messages/" + id + "/" + action + "/",
+            type:"POST", contentType:"application/json",data:JSON.stringify(body)})
+            .done(message => {
+                if (body.scope === "me") removeLocal(id);
+                else if (action !== "forward") applyUpdate(message);
+                dialog.close();
+            }).fail(() => sheet("error"));
+    }
+    function button(label, fn) {
+        return $("<button type=button>").text(label).one("click",fn).appendTo(panel);
+    }
+    $(document).on("keydown",event => {
+        if (event.key === "Escape") closeMessageContextMenu();
+    });
+    $messageContextMenu.on("click", "[data-message-action]", function () {
+        const action = $(this).data("message-action");
+        const message = liveMessages.get(String(contextMessageId));
+        closeMessageContextMenu();
+        if (!message) return;
+
+
+        if (action === "reply") {
+            replyTargetId = message.id;
+            const senderName = [message.sender?.first_name, message.sender?.last_name].filter(Boolean).join(" ") || message.sender?.username || "";
+            $("#replyComposerText").text(senderName + ": " + (message.content || ""));
+            $("#replyComposer").prop("hidden", false);
+            $messageInput.trigger("focus");
+            return;
+        }
+        if (action === "copy") {
+            const fallback = () => $("<textarea readonly>").val(message.content).appendTo(sheet("copy")).trigger("select");
+            if (navigator.clipboard) navigator.clipboard.writeText(message.content).catch(fallback);
+            else fallback();
+        } else if (action === "info") {
+            sheet("info");
+            for (const [key, value] of [["sent", message.created_at],["delivered",message.delivered_at],["read",message.read_at],["edited",message.edited_at]]) {
+                if (!value && key === "edited") continue;
+                $("<p>").text(t(key)+" · "+(value ? new Date(value).toLocaleString(window.currentLanguage) : "—")).appendTo(panel);
+            }
+        } else if (action === "forward") {
+            sheet("forward");
+            apiRequest({url:API_URL+"/api/conversations/"}).done(list => {
+                if (!dialog.open) return;
+                for (const chat of list) {
+                    const peer = chat.participants.find(user => user.id !== currentUser.id) || currentUser;
+                    button(peer.first_name || peer.username, () => submitAction(message.id, "forward",
+                        {conversation_id:chat.id, client_id:generateClientId()})).attr("data-destination", chat.id);
+                }
+            }).fail(()=>sheet("error"));
+        } else if (action === "edit") {
+            const field = $("<textarea maxlength=10000>").val(message.content).appendTo(sheet("edit")).trigger("focus");
+            button(t("save"), () => submitAction(message.id,"edit",{content:field.val()}));
+        } else if (action === "react") {
+            sheet("react").addClass("reactions-grid");
+            for (const emoji of ["👍","❤️","😂","😮","😢","🙏","🔥","👏"]) {
+                const active = message.reactions?.some(r => r.user_id === currentUser.id && r.emoji === emoji);
+                button(emoji, () => submitAction(message.id,"reactions",{emoji, active:!active})).attr("aria-pressed",!!active);
+            }
+        } else if (action === "delete-me" || action === "delete-everyone") {
+            const scope = action === "delete-me" ? "me" : "everyone";
+            const label = scope === "me" ? "deleteMe" : "deleteEveryone";
+            sheet(label);
+            button(t(label), () => submitAction(message.id,"delete",{scope})).addClass("danger");
+        }
+    });
+    dialog.addEventListener("close", () => panel.empty().removeClass("reactions-grid"));
+    $("#closeAction").on("click", () => dialog.close());
+
+    $("#cancelReplyButton").on("click", function () {
+        replyTargetId = null;
+        $("#replyComposer").prop("hidden", true);
+    });
 
     // =========================================================
     // ESC
@@ -4909,4 +5117,3 @@ $(document).ready(function () {
     // };
 
 });
-
