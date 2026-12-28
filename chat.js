@@ -108,6 +108,8 @@ $(document).ready(function () {
             dbReadyReject = reject;
 
         });
+    // An open failure can precede the first write. changePending handles it.
+    dbReadyPromise.catch(()=>{});
 
 
     /*
@@ -122,91 +124,13 @@ $(document).ready(function () {
     let chatInitialized = false;
 
 
-    // =========================================================
-    // WEBSOCKET STATE
-    // =========================================================
-
-    let socket = null;
-
-    let reconnectTimer = null;
-
-    let presenceTimer = null;
-
-
-    /*
-     * WebSocket connection Promise.
-     *
-     * Eyni anda bir neçə connectWebSocket()
-     * çağırılmasının qarşısını alır.
-     */
-    let socketConnectionPromise = null;
-
-
-    /*
-     * Socket bağlanarkən köhnə socket-in
-     * event-lərinin yeni socket-ə qarışmaması üçün.
-     */
-    let socketGeneration = 0;
-
-
-    // =========================================================
-    // OUTGOING MESSAGE QUEUE
-    // =========================================================
-
-    /*
-     * ÇOX VACİB:
-     *
-     * Artıq sendMessage() özü socket.send()
-     * etmir.
-     *
-     * Bütün mesajlar:
-     *
-     * sendMessage()
-     *      ↓
-     * IndexedDB pending
-     *      ↓
-     * processOutgoingQueue()
-     *      ↓
-     * WebSocket
-     *      ↓
-     * ACK
-     *
-     * axını ilə gedir.
-     */
-
-
-    /*
-     * Hazırda ACK gözlənilən client_id.
-     */
-    let waitingForAckClientId = null;
-
-
-    /*
-     * Hazırda ACK gözləyən Promise resolve/reject.
-     */
-    let waitingForAckResolve = null;
-    let waitingForAckReject = null;
-
-
-    /*
-     * Queue işləyir?
-     */
-    let outgoingQueueRunning = false;
-
-
-    /*
-     * Queue yenidən işlədilməlidir?
-     */
-    let outgoingQueueRequested = false;
-
-
-    /*
-     * ACK timeout.
-     *
-     * Server çox gec cavab verərsə queue sonsuza qədər
-     * bloklanmasın.
-     */
-    const ACK_TIMEOUT = 15000;
+    const pending = new Map();
+    const pendingRows = new Map();
+    let lastQueued = 0, activeAck, retryTimer, draining = false;
+    let connection;
+    const roomUrl = API_URL + "/api/conversations/" + conversationId + "/";
+    const pendingOrder = (a,b) => getMessageTimestamp(a)-getMessageTimestamp(b)
+        || String(a.client_id).localeCompare(String(b.client_id));
 
 
     // =========================================================
@@ -700,212 +624,24 @@ $(document).ready(function () {
     // SAVE PENDING MESSAGE
     // =========================================================
 
-    function savePendingMessageToDB(message) {
-
-        if (
-            !message ||
-            !message.client_id
-        ) {
-
-            return Promise.resolve(false);
-
-        }
-
-
-        return dbReadyPromise
-            .then(function () {
-
-                if (!db) {
-                    return false;
-                }
-
-
-                const pendingMessage = {
-
-                    client_id:
-                        String(
-                            message.client_id
-                        ),
-
-                    conversationId:
-                        String(
-                            conversationId
-                        ),
-
-                    sender:
-                        message.sender ||
-                        currentUser,
-
-                    content:
-                        message.content || "",
-
-                    reply_to:
-                        message.reply_to ?? null,
-
-                    created_at:
-                        message.created_at ||
-                        new Date().toISOString(),
-
-                    optimistic:
-                        true
-
-                };
-
-
-                return new Promise(
-                    function (resolve) {
-
-                        try {
-
-                            const transaction =
-                                db.transaction(
-                                    PENDING_MESSAGE_STORE,
-                                    "readwrite"
-                                );
-
-
-                            const store =
-                                transaction.objectStore(
-                                    PENDING_MESSAGE_STORE
-                                );
-
-
-                            const request =
-                                store.put(
-                                    pendingMessage
-                                );
-
-
-                            request.onsuccess =
-                                function () {
-
-                                    resolve(true);
-
-                                };
-
-
-                            request.onerror =
-                                function () {
-
-                                    console.error(
-                                        "Pending mesaj IndexedDB-yə yazılmadı:",
-                                        request.error
-                                    );
-
-
-                                    resolve(false);
-
-                                };
-
-
-                        } catch (error) {
-
-                            console.error(
-                                "Pending mesaj IndexedDB xətası:",
-                                error
-                            );
-
-
-                            resolve(false);
-
-                        }
-
-                    }
-                );
-
-            })
-            .catch(function (error) {
-
-                console.warn(
-                    "Pending DB hazır deyil:",
-                    error
-                );
-
-
-                return false;
-
+    // Commit, not request.onsuccess, is the durable boundary on reload.
+    async function changePending(id, item) {
+        try {
+            await dbReadyPromise;
+            return await new Promise((resolve,reject) => {
+                const tx = db.transaction(PENDING_MESSAGE_STORE,"readwrite");
+                const store = tx.objectStore(PENDING_MESSAGE_STORE);
+                tx.oncomplete = () => resolve(true);
+                tx.onabort = () => reject(tx.error);
+                if (item) store.put(item);
+                else store.delete(String(id));
             });
-
+        } catch { return false; }
     }
 
-
-    // =========================================================
-    // DELETE PENDING MESSAGE
-    // =========================================================
-
-    function deletePendingMessageFromDB(clientId) {
-
-        if (
-            !db ||
-            !clientId
-        ) {
-            return Promise.resolve(false);
-        }
-
-
-        return new Promise(
-            function (resolve) {
-
-                try {
-
-                    const transaction =
-                        db.transaction(
-                            PENDING_MESSAGE_STORE,
-                            "readwrite"
-                        );
-
-
-                    const store =
-                        transaction.objectStore(
-                            PENDING_MESSAGE_STORE
-                        );
-
-
-                    const request =
-                        store.delete(
-                            String(clientId)
-                        );
-
-
-                    request.onsuccess =
-                        function () {
-
-                            resolve(true);
-
-                        };
-
-
-                    request.onerror =
-                        function () {
-
-                            console.warn(
-                                "Pending mesaj silinmədi:",
-                                request.error
-                            );
-
-
-                            resolve(false);
-
-                        };
-
-                } catch (error) {
-
-                    console.warn(
-                        "Pending mesaj silinərkən xəta:",
-                        error
-                    );
-
-
-                    resolve(false);
-
-                }
-
-            }
-        );
-
+    function deletePendingMessageFromDB(id) {
+        return changePending(id, null);
     }
-
-
     function deleteMessageFromDB(messageId) {
         if (!db || messageId === null || messageId === undefined) return;
         try {
@@ -1150,7 +886,7 @@ $(document).ready(function () {
                         function (message) {
 
                             if (
-                                message &&
+                                message && message.sender?.id === currentUser.id &&
                                 message.client_id
                             ) {
 
@@ -1181,29 +917,7 @@ $(document).ready(function () {
                             );
 
                         })
-                        .sort(function (a, b) {
-
-                            const timeDifference =
-                                getMessageTimestamp(a) -
-                                getMessageTimestamp(b);
-
-
-                            if (
-                                timeDifference !== 0
-                            ) {
-
-                                return timeDifference;
-
-                            }
-
-
-                            return String(
-                                a.client_id
-                            ).localeCompare(
-                                String(b.client_id)
-                            );
-
-                        })
+                        .sort(pendingOrder)
                         .forEach(function (message) {
 
                             const clientId =
@@ -1245,9 +959,9 @@ $(document).ready(function () {
                             }
 
 
-                            renderOptimisticMessage(
-                                message
-                            );
+                            lastQueued = Math.max(lastQueued, getMessageTimestamp(message));
+                            pending.set(clientId,message);
+                            renderOptimisticMessage(message);
 
                         });
 
@@ -1344,7 +1058,9 @@ $(document).ready(function () {
 
         document.addEventListener("visibilitychange", scheduleReceipts);
 
-        connectWebSocket();
+        connection.connect();
+        requestOutgoingQueue();
+        recoverOutbox(currentUser.id,conversationId);
 
     }
 
@@ -1507,7 +1223,7 @@ $(document).ready(function () {
 
             url:
                 API_URL +
-                "/api/conversations/",
+                "/api/conversations/?id=" + conversationId,
 
             type:
                 "GET",
@@ -1604,156 +1320,58 @@ $(document).ready(function () {
     // LOAD MESSAGES API
     // =========================================================
 
+    let syncing, syncAgain = false, cursor = null, pollTimer, pollAt = 0;
+    const socketOpen = () => connection.current()?.readyState === WebSocket.OPEN;
+
+    function scheduleSync() {
+        if (!document.hidden && navigator.onLine !== false) {
+            const delay = socketOpen() ? 45000 : 5000;
+            // Failing handshakes must never postpone the REST fallback.
+            if (pollTimer && pollAt <= Date.now()+delay) return;
+            clearTimeout(pollTimer);
+            pollAt = Date.now()+delay;
+            pollTimer = setTimeout(loadMessages,delay);
+        }
+    }
+
     function loadMessages() {
-
-        apiRequest({
-
-            url:
-                API_URL +
-                "/api/conversations/" +
-                conversationId +
-                "/messages/",
-
-            type:
-                "GET",
-
-
-            success:
-                function (messages) {
-                    $messagesArea.attr("aria-busy","false");
-
-                    if (
-                        !Array.isArray(
-                            messages
-                        )
-                    ) {
-
-                        isInitialLoading = false;
-
-                        return;
-
-                    }
-
-
-                    const serverMessages =
-                        messages
-                            .filter(
-                                isRealServerMessage
-                            )
-                            .sort(
-                                function (a, b) {
-
-                                    return (
-                                        Number(a.id) -
-                                        Number(b.id)
-                                    );
-
-                                }
-                            )
-                            .slice(-20);
-
-
-                    let changed = false;
-
-
-                    const pageIds = new Set(serverMessages.map(m => String(m.id)));
-                    if (isInitialLoading) {
-                        for (const [id,m] of liveMessages) {
-                            if (m.cached && !pageIds.has(id)) removeLocal(id);
-                        }
-                    }
-                    serverMessages.forEach(
-                        function (message) {
-
-                            if (liveMessages.has(String(message.id))) applyUpdate(message);
-                            /*
-                             * Əvvəl reconciliation.
-                             *
-                             * Əgər optimistic DOM varsa,
-                             * onu yerindən tərpətmədən
-                             * real mesaja çeviririk.
-                             */
-                            if (
-                                reconcileOptimisticMessage(
-                                    message
-                                )
-                            ) {
-
-                                changed = true;
-
-                                return;
-
-                            }
-
-
-                            /*
-                             * Normal server message.
-                             */
-                            if (
-                                insertServerMessageInOrder(
-                                    message,
-                                    true
-                                )
-                            ) {
-
-                                changed = true;
-
-                            }
-
-                        }
-                    );
-
-
-                    if (
-                        serverMessages.length
-                    ) {
-
-                        oldestMessageId =
-                            serverMessages[0].id;
-
-                    }
-
-
-                    hasMoreMessages =
-                        serverMessages.length === 20;
-
-
-                    isInitialLoading = false;
-
-
-                    /*
-                     * İlk API load zamanı aşağıda qal.
-                     */
-                    if (!changed) {
-
-                        requestAnimationFrame(
-                            function () {
-
-                                scrollToBottom();
-
-                            }
-                        );
-
-                    }
-
-                },
-
-
-            error:
-                function (xhr) {
-
-                    console.warn(
-                        "Mesajlar API-dən yüklənmədi:",
-                        xhr.status
-                    );
-
-
-                    isInitialLoading = false;
-
+        clearTimeout(pollTimer);
+        pollTimer = null;
+        if (!chatInitialized || navigator.onLine === false) return;
+        if (syncing) { syncAgain = true; return; }
+        // Revalidate the most recent page as well as any missed events. Never
+        // advance this cursor on a socket frame that could jump over a gap.
+        const known = [...liveMessages.keys()].map(Number).sort((a,b)=>a-b);
+        const high = cursor ?? known.at(-1);
+        let after = high == null ? null : Math.min(high, (known.at(-20) || known[0] || 1)-1);
+        syncing = (async () => {
+            do {
+                const snapshot = new Map(liveMessages);
+                const page = await apiRequest({url:roomUrl+"messages/"+(after===null?"":"?after="+after)});
+                if (!Array.isArray(page)) break;
+                const follow = cursor === null || isNearBottom();
+                const ids = new Set(page.map(m=>String(m.id)));
+                for (const [id,m] of snapshot) {
+                    if (liveMessages.get(id) === m && Number(id) > (after ?? 0) && !ids.has(id)
+                        && (page.length < 100 || Number(id) <= page.at(-1).id)) removeLocal(id);
                 }
-
-        });
-
+                for (const m of page) receiveMessage(m);
+                if (cursor === null) hasMoreMessages = page.length >= 20 || known.length >= 20;
+                const next = Number(page.at(-1)?.id || after || 0);
+                cursor = Math.max(next, cursor ?? 0);
+                if (follow && page.length) scrollToBottom();
+                if (page.length < 100 || next <= after) break;
+                after = next;
+            } while (true);
+        })().catch(()=>{ /* retry on next heartbeat or network recovery */ })
+          .finally(()=>{
+              syncing = null;
+              isInitialLoading = false;
+              $messagesArea.attr("aria-busy","false");
+              scheduleReceipts();
+              scheduleSync();
+              if (syncAgain) { syncAgain = false; loadMessages(); }
+          });
     }
 
 
@@ -1762,12 +1380,14 @@ $(document).ready(function () {
     const acknowledgements = new Map();
     let receiptTimer;
     function scheduleReceipts() {
-        clearTimeout(receiptTimer);
-        receiptTimer = setTimeout(function () {
+        if (receiptTimer || navigator.onLine === false) return;
+        receiptTimer = setTimeout(() => {
+            receiptTimer = null;
             const box = $messagesArea[0].getBoundingClientRect();
             const batches = [[], []];
             $messagesArea.find(".received:not(.optimistic-message)").each(function () {
                 const id = Number(this.dataset.messageId);
+                if (acknowledgements.get(id) === 2 || liveMessages.get(String(id))?.cached) return;
                 const rect = this.getBoundingClientRect();
                 const visible = !document.hidden && rect.height > 0 && rect.bottom > box.top && rect.top < box.bottom;
                 const level = visible ? 2 : 1;
@@ -1777,14 +1397,16 @@ $(document).ready(function () {
             });
             batches.forEach((ids, index) => {
                 while (ids.length) {
-                    const batch = ids.splice(0, 100);
-                    apiRequest({url: API_URL + "/api/conversations/" + conversationId + "/read/",
-                        type:"POST", contentType:"application/json",
-                        data:JSON.stringify({ids:batch, read:index === 1, device_id:deviceId})
-                    }).fail(() => batch.forEach(id => acknowledgements.delete(id)));
+                    const batch = ids.splice(0,100);
+                    apiRequest({url:roomUrl+"read/", type:"POST",contentType:"application/json",
+                        data:JSON.stringify({ids:batch,read:index===1,device_id:deviceId})})
+                      .fail(()=>{
+                          for (const id of batch) if (acknowledgements.get(id)===index+1) acknowledgements.delete(id);
+                          setTimeout(scheduleReceipts,3000);
+                      });
                 }
             });
-        }, 160);
+        },180);
     }
     $messagesArea.on("scroll", scheduleReceipts);
     const hiddenIds = new Set();
@@ -1805,11 +1427,30 @@ $(document).ready(function () {
     }
     function applyUpdate(message) {
         const id = String(message.id);
-        if (hiddenIds.has(id) || !liveMessages.has(id)) return;
-        liveMessages.set(id, message);
-        $messagesArea.find('[data-message-id="' + id + '"]').replaceWith(createMessageElement(message));
-        saveMessageToDB(message);
-        refreshQuotes(id);
+        const old = liveMessages.get(id);
+        if (!old || hiddenIds.has(id)) return;
+        // A delayed history response must not roll back a receipt or tombstone.
+        if (old.deleted_for_everyone && !message.deleted_for_everyone) return;
+        if (old.edited_at && (!message.edited_at || old.edited_at > message.edited_at) && !message.deleted_for_everyone) return;
+        const merged = {...message, delivered_at:old.delivered_at || message.delivered_at,
+            read_at:old.read_at || message.read_at, is_read:old.is_read || message.is_read};
+        if (!old.cached && JSON.stringify(old) === JSON.stringify(merged)) return;
+        liveMessages.set(id,merged);
+        $messagesArea.find('[data-message-id="' + id + '"]').replaceWith(createMessageElement(merged));
+        saveMessageToDB(merged);
+        if (old.content !== merged.content) refreshQuotes(id);
+    }
+
+    function setStatus(row, m) {
+        const level = m.optimistic ? (m.failed ? "failed" : "sending")
+            : m.read_at || m.is_read ? "read" : m.delivered_at ? "delivered" : "sent";
+        const icon = {sending:"clock",failed:"circle-exclamation",sent:"check",delivered:"check-double",read:"check-double"}[level];
+        row.attr("data-status",level).find(".message-read")
+            .attr("class","message-read fa-solid fa-"+icon+(level==="read"?" is-read":""))
+            .attr({title:t(level),"aria-label":t(level)});
+        row.find(".retry-send").remove();
+        if (level==="failed") $("<button type=button class=retry-send>").text(t("retry"))
+            .on("click",e=>{e.stopPropagation(); retry(m.client_id);}).appendTo(row.find(".message-meta"));
     }
 
     function createMessageElement(message) {
@@ -1886,10 +1527,7 @@ $(document).ready(function () {
 
                             <time></time>
 
-                            ${isSent
-                    ? '<i class="fa-solid fa-check message-read' + (message.is_read ? ' is-read' : '') + '"></i>'
-                    : ''
-                }
+                            ${isSent ? '<i class="message-read"></i>' : ''}
 
                         </div>
 
@@ -1902,7 +1540,7 @@ $(document).ready(function () {
         $message.find(".message-bubble").attr({tabindex:0, "aria-haspopup":"menu"});
         if (message.edited_at) $("<small>").text(t("edited")).prependTo($message.find(".message-meta"));
         if (message.forwarded) $("<small>").text(t("forward")).prependTo($message.find(".message-bubble"));
-        if (message.delivered_at || message.is_read) $message.find(".message-read").removeClass("fa-check").addClass("fa-check-double");
+        if (isSent) setStatus($message,message);
         if (message.reply_to) {
             const repliedMessage = liveMessages.get(String(message.reply_to));
             const replyText = repliedMessage
@@ -1978,572 +1616,55 @@ $(document).ready(function () {
     // FIND OPTIMISTIC BY CLIENT ID
     // =========================================================
 
-    function findOptimisticByClientId(clientId) {
-
-        if (!clientId) {
-            return null;
-        }
-
-
-        const target =
-            String(clientId);
-
-
-        const $messages =
-            $messagesArea.find(
-                ".optimistic-message"
-            );
-
-
-        for (
-            let i = 0;
-            i < $messages.length;
-            i++
-        ) {
-
-            const $item =
-                $($messages[i]);
-
-
-            const itemClientId =
-                $item.attr(
-                    "data-client-id"
-                );
-
-
-            if (
-                String(itemClientId || "") ===
-                target
-            ) {
-
-                return $item;
-
-            }
-
-        }
-
-
-        return null;
-
+    function findOptimisticByClientId(id) {
+        return pendingRows.get(String(id));
     }
 
-
-    // =========================================================
-    // INSERT SERVER MESSAGE IN ORDER
-    // =========================================================
-
-    function insertServerMessageInOrder(
-        message,
-        saveToDB = true
-    ) {
-
-        if (
-            !isRealServerMessage(message)
-        ) {
-            return false;
+    function insertServerMessageInOrder(message, saveToDB = true) {
+        if (!isRealServerMessage(message)) return false;
+        const id = String(message.id);
+        if (renderedMessageIds.has(id) || hiddenIds.has(id)) return false;
+        const row = createMessageElement(message);
+        // Walk only the out-of-order suffix. Pending rows always follow committed ones.
+        const box = $messagesArea[0];
+        let node = box.lastElementChild;
+        while (node && (node.classList.contains("optimistic-message") || Number(node.dataset.messageId)>Number(id))) {
+            node = node.previousElementSibling;
         }
-
-
-        const messageId =
-            String(message.id);
-
-
-        /*
-         * Duplicate.
-         */
-        if (
-            renderedMessageIds.has(
-                messageId
-            )
-        ) {
-
-            return false;
-
-        }
-
-
-        if (hiddenIds.has(messageId)) return false;
-        scheduleReceipts();
-        const messageNumericId =
-            Number(message.id);
-
-
-        const $message =
-            createMessageElement(
-                message
-            );
-
-
-        let inserted = false;
-
-
-        const tail = $messagesArea[0].lastElementChild;
-        const $rows = tail && Number(tail.dataset.messageId) > messageNumericId
-            ? $messagesArea.find(".message-row") : $();
-
-
-        /*
-         * Server ID əsas authoritative order-dir.
-         *
-         * Optimistic row-lara toxunmuruq.
-         *
-         * Əgər qarşıdakı row real server mesajıdır
-         * və onun ID-si böyükdürsə, bundan əvvəl salırıq.
-         */
-        $rows.each(
-            function () {
-
-                if (inserted) {
-                    return;
-                }
-
-
-                const $row =
-                    $(this);
-
-
-                const rowMessageId =
-                    $row.attr(
-                        "data-message-id"
-                    );
-
-
-                /*
-                 * Optimistic mesajdırsa:
-                 *
-                 * onun yerini dəyişmirik.
-                 *
-                 * Sadəcə davam edirik.
-                 */
-                if (
-                    $row.hasClass(
-                        "optimistic-message"
-                    )
-                ) {
-
-                    return;
-
-                }
-
-
-                const rowNumericId =
-                    Number(
-                        rowMessageId
-                    );
-
-
-                if (
-                    Number.isFinite(
-                        rowNumericId
-                    ) &&
-                    rowNumericId >
-                    messageNumericId
-                ) {
-
-                    $message.insertBefore(
-                        $row
-                    );
-
-
-                    inserted = true;
-
-                }
-
-            }
-        );
-
-
-        if (!inserted) {
-
-            /*
-             * Yeni real server mesajı ən sona.
-             *
-             * Optimistic mesajlar varsa belə,
-             * onların DOM yeri dəyişdirilmir.
-             */
-            $messagesArea.append(
-                $message
-            );
-
-        }
-
-
-        renderedMessageIds.add(
-            messageId
-        );
-
-
-        liveMessages.set(
-            messageId,
-            message
-        );
-
-
-        if (saveToDB) {
-
-            saveMessageToDB(
-                message
-            );
-
-        }
-
-
+        box.insertBefore(row[0],node ? node.nextSibling : box.firstChild);
+        renderedMessageIds.add(id);
+        liveMessages.set(id,message);
+        oldestMessageId = Math.min(oldestMessageId || Number(id),Number(id));
+        if (saveToDB) saveMessageToDB(message);
+        if (message.sender?.id !== currentUser.id && !message.cached) scheduleReceipts();
         return true;
-
     }
 
-
-    // =========================================================
-    // RECONCILE OPTIMISTIC MESSAGE
-    // =========================================================
-
-    function reconcileOptimisticMessage(
-        serverMessage
-    ) {
-
-        if (
-            !isRealServerMessage(
-                serverMessage
-            )
-        ) {
+    function receiveMessage(message) {
+        if (!isRealServerMessage(message) || String(message.conversation)!==conversationId) return false;
+        const id = String(message.id);
+        const clientId = message.client_id;
+        const own = message.sender?.id === currentUser.id;
+        if (own && clientId && pending.has(clientId)) {
+            pendingRows.get(clientId)?.remove();
+            pendingRows.delete(clientId);
+            pending.delete(clientId);
+            if (activeAck?.id === clientId) activeAck.finish(true);
+            deletePendingMessageFromDB(clientId);
+        }
+        if (liveMessages.has(id)) {
+            applyUpdate(message);
             return false;
         }
-
-
-        /*
-         * ÇOX VACİB:
-         *
-         * Artıq content fallback YOXDUR.
-         *
-         * Yalnız client_id ilə match edirik.
-         *
-         * Beləliklə:
-         *
-         * 1
-         * 2
-         * 3
-         * 1
-         * 4
-         * 5
-         *
-         * kimi eyni content-lər qarışmır.
-         */
-        if (serverMessage.sender?.id !== currentUser.id) return false;
-        const clientId =
-            serverMessage.client_id
-                ? String(
-                    serverMessage.client_id
-                )
-                : null;
-
-
-        /*
-         * Backend client_id qaytarmırsa,
-         * optimistic mesajı təxmin etməyə çalışma.
-         */
-        if (!clientId) {
-
-            return false;
-
-        }
-
-
-        const serverMessageId =
-            String(
-                serverMessage.id
-            );
-
-
-        const $optimistic =
-            findOptimisticByClientId(
-                clientId
-            );
-
-
-        /*
-         * -----------------------------------------------------
-         * SERVER MESSAGE ALREADY RENDERED
-         * -----------------------------------------------------
-         */
-
-        if (
-            renderedMessageIds.has(
-                serverMessageId
-            )
-        ) {
-
-            if (
-                $optimistic &&
-                $optimistic.length
-            ) {
-
-                $optimistic.remove();
-
-            }
-
-
-            deletePendingMessageFromDB(
-                clientId
-            );
-
-
-            return true;
-
-        }
-
-
-        /*
-         * -----------------------------------------------------
-         * OPTIMISTIC DOM YOXDUR
-         * -----------------------------------------------------
-         *
-         * Reload / API race zamanı mümkündür.
-         *
-         * Bu halda real mesajı normal render edirik.
-         */
-
-        if (
-            !$optimistic ||
-            !$optimistic.length
-        ) {
-
-            deletePendingMessageFromDB(
-                clientId
-            );
-
-
-            return insertServerMessageInOrder(
-                serverMessage,
-                true
-            );
-
-        }
-
-
-        /*
-         * -----------------------------------------------------
-         * OPTIMISTIC → REAL
-         * -----------------------------------------------------
-         *
-         * ƏSAS QAYDA:
-         *
-         * DOM elementinin yeri DƏYİŞMİR.
-         *
-         * Sadəcə həmin elementin məlumatları dəyişir.
-         */
-
-        $optimistic
-            .removeClass(
-                "optimistic-message"
-            )
-            .attr(
-                "data-message-id",
-                serverMessageId
-            )
-            .attr(
-                "data-client-id",
-                clientId
-            )
-            .attr(
-                "data-created-at",
-                serverMessage.created_at || ""
-            );
-
-
-        /*
-         * Content.
-         */
-
-        $optimistic
-            .find("p")
-            .text(
-                serverMessage.content || ""
-            );
-
-
-        /*
-         * Time.
-         */
-
-        $optimistic
-            .find("time")
-            .text(
-                formatMessageTime(
-                    serverMessage.created_at
-                )
-            );
-
-
-        /*
-         * Sent / received.
-         */
-
-        const senderId =
-            serverMessage.sender &&
-            serverMessage.sender.id;
-
-
-        const currentUserId =
-            currentUser &&
-            currentUser.id;
-
-
-        const isSent =
-            String(senderId) ===
-            String(currentUserId);
-
-
-        $optimistic
-            .removeClass(
-                "sent received"
-            )
-            .addClass(
-                isSent
-                    ? "sent"
-                    : "received"
-            );
-
-
-        /*
-         * Check icon.
-         */
-
-        if (
-            isSent &&
-            !$optimistic.find(
-                ".message-read"
-            ).length
-        ) {
-
-            $optimistic
-                .find(
-                    ".message-meta"
-                )
-                .append(
-                    '<i class="fa-solid fa-check message-read"></i>'
-                );
-
-        }
-
-
-        /*
-         * Memory state.
-         */
-
-        renderedMessageIds.add(
-            serverMessageId
-        );
-
-
-        liveMessages.set(
-            serverMessageId,
-            serverMessage
-        );
-
-
-        /*
-         * Real mesajı DB-yə yaz.
-         */
-
-        saveMessageToDB(
-            serverMessage
-        );
-
-
-        /*
-         * Pending artıq lazım deyil.
-         */
-
-        deletePendingMessageFromDB(
-            clientId
-        );
-
-
-        return true;
-
+        return insertServerMessageInOrder(message);
     }
-
-
-    // =========================================================
-    // RENDER OPTIMISTIC MESSAGE
-    // =========================================================
 
     function renderOptimisticMessage(message) {
-
-        if (
-            !message ||
-            !message.client_id
-        ) {
-            return;
-        }
-
-
-        /*
-         * Duplicate optimistic message yaratma.
-         */
-        if (
-            findOptimisticByClientId(
-                message.client_id
-            )
-        ) {
-
-            return;
-
-        }
-
-
-        const $message =
-            createMessageElement({
-                ...message,
-                optimistic: true
-            });
-
-
-        /*
-         * Optimistic mesaj həmişə
-         * öz local send sırasına görə sona əlavə olunur.
-         */
-        $messagesArea.append(
-            $message
-        );
-
+        if (pendingRows.has(message.client_id)) return;
+        const row = createMessageElement({...message,optimistic:true});
+        pendingRows.set(message.client_id,row);
+        $messagesArea.append(row);
     }
-
-
-    // =========================================================
-    // RENDER MESSAGE
-    // =========================================================
-
-    function renderMessage(message) {
-
-        if (!message) {
-            return;
-        }
-
-
-        if (message.optimistic) {
-
-            renderOptimisticMessage(
-                message
-            );
-
-            return;
-
-        }
-
-
-        insertServerMessageInOrder(
-            message,
-            true
-        );
-
-    }
-
-
-    // =========================================================
-    // ESCAPE ATTRIBUTE
-    // =========================================================
-
     function escapeHtmlAttribute(value) {
 
         return String(value)
@@ -2726,8 +1847,7 @@ $(document).ready(function () {
             content:
                 message,
 
-            created_at:
-                new Date().toISOString(),
+            created_at: new Date(lastQueued = Math.max(lastQueued+1, Date.now())).toISOString(),
 
             optimistic:
                 true
@@ -2752,617 +1872,99 @@ $(document).ready(function () {
         scrollToBottom();
 
 
-        /*
-         * 3. ƏVVƏL DB.
-         *
-         * Reload indi olsa belə mesaj itməyəcək.
-         */
-        const saved =
-            await savePendingMessageToDB(
-                optimisticMessage
-            );
+        await stage(optimisticMessage);
+    }
 
-
+    async function stage(item) {
+        const id = item.client_id;
+        pending.set(id,item);
+        item.saving = true;
+        const saved = await changePending(id,{...item,saving:false});
+        item.saving = false;
+        if (!pending.has(id)) return;
         if (!saved) {
-
-            console.warn(
-                "Pending mesaj DB-yə yazılmadı:",
-                clientId
-            );
-
+            item.failed = true;
+            setStatus(pendingRows.get(id),item);
         }
-
-
-        /*
-         * 4. Socket hazırdırsa queue-ni işə sal.
-         *
-         * Artıq BURADA socket.send() YOXDUR.
-         */
         requestOutgoingQueue();
-
     }
 
-
-    // =========================================================
-    // REQUEST OUTGOING QUEUE
-    // =========================================================
-
-    function requestOutgoingQueue() {
-
-        outgoingQueueRequested = true;
-
-
-        processOutgoingQueue();
-
+    async function retry(id) {
+        const item = pending.get(id);
+        if (!item?.failed) return;
+        item.failed = false;
+        item.attempts = 0;
+        setStatus(pendingRows.get(id),item);
+        await stage(item);
     }
 
-
-    // =========================================================
-    // WAIT FOR SOCKET OPEN
-    // =========================================================
-
-    function waitForSocketOpen() {
-
-        if (
-            socket &&
-            socket.readyState ===
-            WebSocket.OPEN
-        ) {
-
-            return Promise.resolve(true);
-
-        }
-
-
-        connectWebSocket();
-
-
-        return new Promise(
-            function (resolve) {
-
-                const check =
-                    function () {
-
-                        if (
-                            socket &&
-                            socket.readyState ===
-                            WebSocket.OPEN
-                        ) {
-
-                            resolve(true);
-
-                            return;
-
-                        }
-
-
-                        if (
-                            !socket ||
-                            socket.readyState ===
-                            WebSocket.CLOSED
-                        ) {
-
-                            /*
-                             * Reconnect artıq schedule olunacaq.
-                             *
-                             * Burada sonsuz interval saxlamırıq.
-                             */
-                            resolve(false);
-
-                            return;
-
-                        }
-
-
-                        setTimeout(
-                            check,
-                            100
-                        );
-
-                    };
-
-
-                check();
-
-            }
-        );
-
+    function waitForAck(item) {
+        return new Promise(resolve => {
+            const finish = result => {
+                clearTimeout(timer);
+                activeAck = null;
+                resolve(result);
+            };
+            const timer = setTimeout(()=>finish(false),4500);
+            activeAck = {id:item.client_id,finish};
+            try {
+                connection.current().send(JSON.stringify({type:"message",ack:true,message:item.content,
+                    client_id:item.client_id,reply_to:item.reply_to || null}));
+            } catch { finish(false); }
+        });
     }
 
-
-    // =========================================================
-    // GET PENDING MESSAGES
-    // =========================================================
-
-    function getPendingMessages() {
-
-        return dbReadyPromise
-            .then(function () {
-
-                if (!db) {
-                    return [];
-                }
-
-
-                return new Promise(
-                    function (resolve) {
-
-                        try {
-
-                            const transaction =
-                                db.transaction(
-                                    PENDING_MESSAGE_STORE,
-                                    "readonly"
-                                );
-
-
-                            const store =
-                                transaction.objectStore(
-                                    PENDING_MESSAGE_STORE
-                                );
-
-
-                            const index =
-                                store.index(
-                                    "conversationId"
-                                );
-
-
-                            const request =
-                                index.getAll(
-                                    String(
-                                        conversationId
-                                    )
-                                );
-
-
-                            request.onsuccess =
-                                function () {
-
-                                    const messages =
-                                        request.result || [];
-
-
-                                    messages.sort(
-                                        function (a, b) {
-
-                                            const timeDifference =
-                                                getMessageTimestamp(a) -
-                                                getMessageTimestamp(b);
-
-
-                                            if (
-                                                timeDifference !== 0
-                                            ) {
-
-                                                return timeDifference;
-
-                                            }
-
-
-                                            return String(
-                                                a.client_id
-                                            ).localeCompare(
-                                                String(
-                                                    b.client_id
-                                                )
-                                            );
-
-                                        }
-                                    );
-
-
-                                    resolve(
-                                        messages
-                                    );
-
-                                };
-
-
-                            request.onerror =
-                                function () {
-
-                                    console.warn(
-                                        "Pending mesajlar oxunmadı:",
-                                        request.error
-                                    );
-
-
-                                    resolve([]);
-
-                                };
-
-                        } catch (error) {
-
-                            console.warn(
-                                "getPendingMessages xətası:",
-                                error
-                            );
-
-
-                            resolve([]);
-
-                        }
-
-                    }
-                );
-
-            })
-            .catch(function () {
-
-                return [];
-
-            });
-
+    let nextSendAt = 0;
+    function requestOutgoingQueue(delay=0) {
+        if (draining || !chatInitialized || navigator.onLine===false) return;
+        if (delay) nextSendAt = Date.now()+delay;
+        clearTimeout(retryTimer);
+        retryTimer = setTimeout(drain, Math.max(0,nextSendAt-Date.now()));
     }
 
-
-    // =========================================================
-    // SEND ONE PENDING MESSAGE
-    // =========================================================
-
-    function sendPendingMessage(item) {
-
-        return new Promise(
-            async function (resolve, reject) {
-
-                if (
-                    !item ||
-                    !item.client_id ||
-                    !item.content
-                ) {
-
-                    resolve(false);
-
-                    return;
-
-                }
-
-
-                const clientId =
-                    String(
-                        item.client_id
-                    );
-
-
-                /*
-                 * Socket hazır deyilsə.
-                 */
-                const socketReady =
-                    await waitForSocketOpen();
-
-
-                if (!socketReady) {
-
-                    reject(
-                        new Error(
-                            "WebSocket hazır deyil."
-                        )
-                    );
-
-                    return;
-
-                }
-
-
-                /*
-                 * Socket artıq başqa ACK gözləyirsə,
-                 * bu funksiya çağırılmamalıdır.
-                 */
-                if (
-                    waitingForAckClientId
-                ) {
-
-                    reject(
-                        new Error(
-                            "Başqa mesaj ACK gözləyir."
-                        )
-                    );
-
-                    return;
-
-                }
-
-
-                waitingForAckClientId =
-                    clientId;
-
-
-                let timeoutId = null;
-
-
-                waitingForAckResolve =
-                    function () {
-
-                        if (timeoutId) {
-
-                            clearTimeout(
-                                timeoutId
-                            );
-
-                        }
-
-
-                        timeoutId = null;
-
-
-                        waitingForAckClientId =
-                            null;
-
-                        waitingForAckResolve =
-                            null;
-
-                        waitingForAckReject =
-                            null;
-
-
-                        resolve(true);
-
-                    };
-
-
-                waitingForAckReject =
-                    function (error) {
-
-                        if (timeoutId) {
-
-                            clearTimeout(
-                                timeoutId
-                            );
-
-                        }
-
-
-                        timeoutId = null;
-
-
-                        waitingForAckClientId =
-                            null;
-
-                        waitingForAckResolve =
-                            null;
-
-                        waitingForAckReject =
-                            null;
-
-
-                        reject(error);
-
-                    };
-
-
-                /*
-                 * ACK timeout.
-                 */
-                timeoutId =
-                    setTimeout(
-                        function () {
-
-                            if (
-                                waitingForAckReject
-                            ) {
-
-                                waitingForAckReject(
-                                    new Error(
-                                        "ACK timeout"
-                                    )
-                                );
-
-                            }
-
-                        },
-                        ACK_TIMEOUT
-                    );
-
-
-                try {
-
-                    socket.send(
-                        JSON.stringify({
-
-                            message:
-                                String(
-                                    item.content
-                                ),
-
-                            client_id:
-                                clientId,
-
-                            reply_to:
-                                item.reply_to || null
-
-                        })
-                    );
-
-                } catch (error) {
-
-                    if (
-                        waitingForAckReject
-                    ) {
-
-                        waitingForAckReject(
-                            error
-                        );
-
-                    }
-
-                }
-
-            }
-        );
-
-    }
-
-
-    // =========================================================
-    // PROCESS OUTGOING QUEUE
-    // =========================================================
-
-    async function processOutgoingQueue() {
-
-        if (outgoingQueueRunning) {
-            return;
-        }
-
-
-        if (!outgoingQueueRequested) {
-            return;
-        }
-
-
-        outgoingQueueRunning = true;
-
-        outgoingQueueRequested = false;
-
-
+    async function drain() {
+        if (draining) return;
+        draining = true;
+        let nextDelay = 0;
         try {
-
-            while (true) {
-
-                /*
-                 * Pending mesajları DB-dən yenidən oxuyuruq.
-                 *
-                 * Bu çox vacibdir:
-                 *
-                 * 1
-                 * 2
-                 * 3
-                 * 4
-                 * 5
-                 *
-                 * hamısı artıq DB-dədirsə,
-                 * sıra qorunur.
-                 */
-
-                const pendingMessages =
-                    await getPendingMessages();
-
-
-                if (
-                    !pendingMessages.length
-                ) {
-
-                    break;
-
+            // A single in-flight operation preserves send order across both transports.
+            while (navigator.onLine !== false && !loggingOut) {
+                const item = [...pending.values()].filter(m=>!m.failed).sort(pendingOrder)[0];
+                if (!item || item.saving) break;
+                const id = item.client_id;
+                if (socketOpen()) {
+                    const result = await waitForAck(item);
+                    if (!pending.has(id)) continue;
+                    if (result === "rejected") item.failed = true;
                 }
-
-
-                const item =
-                    pendingMessages[0];
-
-
-                if (
-                    !item ||
-                    !item.client_id
-                ) {
-
-                    if (item && item.client_id) {
-
-                        await deletePendingMessageFromDB(
-                            item.client_id
-                        );
-
+                if (navigator.onLine === false) break;
+                if (!item.failed) {
+                    try {
+                        const response = await apiRequest({url:roomUrl+"messages/create/",
+                            type:"POST",contentType:"application/json",
+                            data:JSON.stringify({client_id:id,content:item.content,reply_to:item.reply_to || null})});
+                        if (response.client_id === id) receiveMessage(response);
+                    } catch (xhr) {
+                        if ([400,403,404,409,413,422].includes(xhr.status)) item.failed = true;
+                        if (xhr.status===429) nextDelay = Math.max(1000,Number(xhr.getResponseHeader("Retry-After")||5)*1000);
                     }
-
-                    continue;
-
                 }
-
-
-                /*
-                 * Socket yoxdursa reconnect.
-                 */
-                if (
-                    !socket ||
-                    socket.readyState !==
-                    WebSocket.OPEN
-                ) {
-
-                    connectWebSocket();
-
-                    /*
-                     * Bu anda queue dayansın.
-                     *
-                     * Socket onopen yenidən
-                     * requestOutgoingQueue() çağıracaq.
-                     */
+                if (!pending.has(id)) continue;
+                if (navigator.onLine === false) break;
+                item.attempts = (item.attempts || 0)+1;
+                if (!item.failed && item.attempts < 4) {
+                    nextDelay ||= 500 * 2**item.attempts;
                     break;
-
                 }
-
-
-                try {
-
-                    /*
-                     * YALNIZ BİR mesaj göndərilir.
-                     *
-                     * ACK gələnə qədər ikinci mesaj
-                     * göndərilmir.
-                     */
-                    await sendPendingMessage(
-                        item
-                    );
-
-
-                    /*
-                     * ACK gəlibsə pending record artıq
-                     * reconcile zamanı silinib.
-                     *
-                     * Amma təhlükəsizlik üçün:
-                     */
-                    await deletePendingMessageFromDB(
-                        item.client_id
-                    );
-
-
-                } catch (error) {
-
-                    console.warn(
-                        "Pending mesaj göndərilməsi dayandı:",
-                        error
-                    );
-
-
-                    /*
-                     * Socket bağlanıbsa:
-                     * reconnect olacaq.
-                     *
-                     * client_id DB-də qalır.
-                     *
-                     * Buna görə mesaj itməyəcək.
-                     */
-                    break;
-
-                }
-
+                item.failed = true;
+                setStatus(pendingRows.get(id),item);
+                await changePending(id,item);
             }
-
         } finally {
-
-            outgoingQueueRunning = false;
-
-
-            /*
-             * Queue işləyərkən yeni mesaj gəlibsə,
-             * yenidən yoxla.
-             */
-            if (
-                outgoingQueueRequested
-            ) {
-
-                processOutgoingQueue();
-
-            }
-
+            draining = false;
+            if (nextDelay) requestOutgoingQueue(nextDelay);
         }
-
     }
-
-
-    // =========================================================
-    // SEND BUTTON
-    // =========================================================
-
     $("#sendButton").on(
         "click",
         function () {
@@ -3748,759 +2350,65 @@ $(document).ready(function () {
     // WEBSOCKET CONNECT
     // =========================================================
 
-    function connectWebSocket() {
-
-        /*
-         * Artıq açıq socket.
-         */
-        if (
-            socket &&
-            socket.readyState ===
-            WebSocket.OPEN
-        ) {
-
-            requestOutgoingQueue();
-
-            return Promise.resolve(true);
-
-        }
-
-
-        /*
-         * Hazırda CONNECTING.
-         */
-        if (
-            socket &&
-            socket.readyState ===
-            WebSocket.CONNECTING
-        ) {
-
-            return socketConnectionPromise ||
-                Promise.resolve(false);
-
-        }
-
-
-        if (reconnectTimer) {
-
-            clearTimeout(
-                reconnectTimer
-            );
-
-            reconnectTimer = null;
-
-        }
-
-
-        const accessToken =
-            authStore.getItem("accessToken"
-            );
-
-
-        if (!accessToken) {
-
-            return Promise.resolve(false);
-
-        }
-
-
-        const wsUrl = API_URL.replace(/^http/, "ws") + "/ws/chat/" + conversationId + "/";
-
-        const generation =
-            ++socketGeneration;
-
-
-        const newSocket =
-            new WebSocket(
-                wsUrl,
-                ["dms", "dms-auth." + accessToken]
-            );
-
-
-        socket =
-            newSocket;
-
-
-        /*
-         * Connection Promise.
-         */
-        socketConnectionPromise =
-            new Promise(
-                function (resolve) {
-
-                    let settled = false;
-
-
-                    function finish(value) {
-
-                        if (settled) {
-                            return;
-                        }
-
-
-                        settled = true;
-
-                        resolve(value);
-
-                    }
-
-
-                    // -------------------------------------------------
-                    // OPEN
-                    // -------------------------------------------------
-
-                    newSocket.onopen =
-                        function () {
-
-                            if (
-                                socket !==
-                                newSocket ||
-                                generation !==
-                                socketGeneration
-                            ) {
-
-                                return;
-
-                            }
-
-
-                            finish(true);
-
-
-                            socketConnectionPromise =
-                                null;
-
-
-                            sendPresence();
-
-
-                            if (presenceTimer) {
-
-                                clearInterval(
-                                    presenceTimer
-                                );
-
-                            }
-
-
-                            presenceTimer =
-                                setInterval(
-                                    function () {
-
-                                        if (
-                                            socket &&
-                                            socket.readyState ===
-                                            WebSocket.OPEN
-                                        ) {
-
-                                            sendPresence();
-
-                                        }
-
-                                    },
-                                    30000
-                                );
-
-
-                            /*
-                             * Socket açılan kimi
-                             * bütün pending-ləri
-                             * nəzarətli queue ilə göndər.
-                             */
-                            requestOutgoingQueue();
-
-                        };
-
-
-                    // -------------------------------------------------
-                    // MESSAGE
-                    // -------------------------------------------------
-
-                    newSocket.onmessage =
-                        function (event) {
-
-                            if (
-                                socket !==
-                                newSocket
-                            ) {
-
-                                return;
-
-                            }
-
-
-                            let data;
-
-
-                            try {
-
-                                data =
-                                    JSON.parse(
-                                        event.data
-                                    );
-
-                            } catch (error) {
-
-                                console.warn(
-                                    "WebSocket JSON xətası:",
-                                    error
-                                );
-
-                                return;
-
-                            }
-
-
-                            if (
-                                !data ||
-                                typeof data !== "object"
-                            ) {
-
-                                return;
-
-                            }
-
-                            if (data.event === "message_hidden") return removeLocal(data.message_id);
-                            if (data.event === "messages_delivered" || data.event === "messages_read") {
-                                for (const id of data.message_ids) {
-                                    const m = liveMessages.get(String(id));
-                                    if (m) applyUpdate({...m, delivered_at:m.delivered_at || data.at,
-                                        is_read:m.is_read || data.event === "messages_read",
-                                        read_at:data.event === "messages_read" ? data.at : m.read_at});
-                                }
-                                return;
-                            }
-                            if (["message_updated","message_deleted"].includes(data.event)) return applyUpdate(data.message);
-                            if (!data.message) {
-
-                                return;
-
-                            }
-
-
-                            const message =
-                                data.message;
-
-
-                            if (
-                                !isRealServerMessage(
-                                    message
-                                )
-                            ) {
-
-                                return;
-
-                            }
-
-
-                            // =============================================
-                            // YENİ MESAJ VƏ BİLDİRİŞ
-                            // =============================================
-
-                            // Mesaj əvvəldən göstərilmişdimi?
-                            const messageId = String(message.id);
-
-                            const wasAlreadyRendered =
-                                renderedMessageIds.has(messageId);
-
-                            // Göndərən və hazırkı istifadəçi
-                            const senderId =
-                                message.sender &&
-                                message.sender.id;
-
-                            const currentUserId =
-                                currentUser &&
-                                currentUser.id;
-
-                            // Mesaj qarşı tərəfdəndir?
-                            const isIncoming =
-                                senderId !== null &&
-                                senderId !== undefined &&
-                                currentUserId !== null &&
-                                currentUserId !== undefined &&
-                                String(senderId) !== String(currentUserId);
-
-                            // Yeni mesaj əlavə olunmazdan əvvəl scroll vəziyyətini yoxla.
-                            const shouldScroll = isNearBottom();
-
-                            // Optimistic mesajı server mesajı ilə uzlaşdır.
-                            const reconciled =
-                                reconcileOptimisticMessage(message);
-
-                            // Bu, hazırda göndərdiyimiz mesajın ACK-ıdır?
-                            const receivedClientId =
-                                message.client_id
-                                    ? String(message.client_id)
-                                    : null;
-
-                            if (
-                                !isIncoming && receivedClientId &&
-                                waitingForAckClientId &&
-                                receivedClientId === waitingForAckClientId
-                            ) {
-                                if (waitingForAckResolve) {
-                                    waitingForAckResolve();
-                                }
-                            }
-
-                            // Mesaj uzlaşdırılıbsa, yeni gələn mesajın bildirişini
-                            // yenə də nəzərə alırıq.
-                            if (reconciled) {
-
-                                if (isIncoming && !wasAlreadyRendered) {
-
-                                    if (shouldScroll) {
-                                        scrollToBottom();
-                                    } else {
-                                        showNewMessageButton();
-                                    }
-
-                                }
-
-                                return;
-                            }
-
-                            // Uzlaşdırılmayıbsa, normal qaydada əlavə et.
-                            const inserted =
-                                insertServerMessageInOrder(
-                                    message,
-                                    true
-                                );
-
-                            // Yalnız yeni əlavə edilən qarşı tərəf mesajı bildiriş yaradır.
-                            if (inserted && isIncoming) {
-
-                                if (shouldScroll) {
-                                    scrollToBottom();
-                                } else {
-                                    showNewMessageButton();
-                                }
-
-                            }
-
-                        };
-
-
-                    // -------------------------------------------------
-                    // CLOSE
-                    // -------------------------------------------------
-
-                    newSocket.onclose =
-                        function () {
-                            renewSocketSession(accessToken);
-
-                            finish(false);
-
-
-                            if (
-                                socket !==
-                                newSocket
-                            ) {
-
-                                return;
-
-                            }
-
-
-                            socket = null;
-
-
-                            socketConnectionPromise =
-                                null;
-
-
-                            /*
-                             * Hazırda ACK gözləyirdiksə,
-                             * onu reject edirik.
-                             *
-                             * Pending DB-də qalır.
-                             */
-                            if (
-                                waitingForAckReject
-                            ) {
-
-                                waitingForAckReject(
-                                    new Error(
-                                        "WebSocket bağlandı."
-                                    )
-                                );
-
-                            }
-
-
-                            if (presenceTimer) {
-
-                                clearInterval(
-                                    presenceTimer
-                                );
-
-
-                                presenceTimer =
-                                    null;
-
-                            }
-
-
-                            scheduleReconnect();
-
-                        };
-
-
-                    // -------------------------------------------------
-                    // ERROR
-                    // -------------------------------------------------
-
-                    newSocket.onerror =
-                        function (error) {
-
-                            if (
-                                socket !==
-                                newSocket
-                            ) {
-
-                                return;
-
-                            }
-
-
-                            console.warn(
-                                "WebSocket xətası:",
-                                error
-                            );
-
-                        };
-
-                }
-            );
-
-
-        return socketConnectionPromise;
-
-    }
-
-
-    // =========================================================
-    // RECONNECT
-    // =========================================================
-
-    function scheduleReconnect() {
-
-        if (reconnectTimer) {
+    function handleFrame(data) {
+        if (data.event==="message_rejected") {
+            if (activeAck && data.client_id===activeAck.id) activeAck.finish("rejected");
             return;
         }
-
-
-        reconnectTimer =
-            setTimeout(
-                function () {
-
-                    reconnectTimer =
-                        null;
-
-
-                    connectWebSocket();
-
-                },
-                1000
-            );
-
-    }
-
-
-    // =========================================================
-    // PRESENCE
-    // =========================================================
-
-    function sendPresence() {
-
-        if (
-            !socket ||
-            socket.readyState !==
-            WebSocket.OPEN
-        ) {
-
+        if (data.event==="message_hidden") return removeLocal(data.message_id);
+        if (["messages_delivered","messages_read"].includes(data.event)) {
+            if (data.reader_id===currentUser.id) return;
+            for (const id of data.message_ids) {
+                const m = liveMessages.get(String(id));
+                if (!m || m.sender.id!==currentUser.id) continue;
+                m.delivered_at ||= data.at;
+                if (data.event==="messages_read") {
+                    m.read_at ||= data.at;
+                    m.is_read = true;
+                }
+                setStatus($messagesArea.find('[data-message-id="'+id+'"]'),m);
+                saveMessageToDB(m);
+            }
             return;
-
         }
-
-
-        try {
-
-            socket.send(
-                JSON.stringify({
-                    type: "presence"
-                })
-            );
-
-        } catch (error) {
-
-            console.warn(
-                "Presence göndərilmədi:",
-                error
-            );
-
+        if (!data.message) return;
+        if (["message_updated","message_deleted"].includes(data.event)) return applyUpdate(data.message);
+        const follow = isNearBottom();
+        if (receiveMessage(data.message)) {
+            if (follow) scrollToBottom();
+            else if (data.message.sender.id!==currentUser.id) showNewMessageButton();
         }
-
     }
 
-
-    // =========================================================
-    // FLUSH PENDING
-    // =========================================================
-
-    /*
-     * Köhnə flushPendingMessages() saxlanılır,
-     * amma artıq ayrıca socket.send() edən sistem deyil.
-     *
-     * Bu funksiyanı başqa hissələr də çağırsa,
-     * təhlükəsiz şəkildə queue-ni işə salır.
-     */
-    function flushPendingMessages() {
-
-        requestOutgoingQueue();
-
-    }
-
-
-    // =========================================================
-    // CHECK NEW MESSAGES
-    // =========================================================
-
-    function checkNewMessages() {
-
-        apiRequest({
-
-            url:
-                API_URL +
-                "/api/conversations/" +
-                conversationId +
-                "/messages/",
-
-            type: "GET",
-
-            success: function (messages) {
-
-                if (!Array.isArray(messages)) {
-                    return;
-                }
-
-                const shouldScroll = isNearBottom();
-
-                let incomingAdded = false;
-
-                messages
-                    .filter(isRealServerMessage)
-                    .sort(function (a, b) {
-                        return Number(a.id) - Number(b.id);
-                    })
-                    .forEach(function (message) {
-
-                        const senderId =
-                            message.sender &&
-                            message.sender.id;
-
-                        const currentUserId =
-                            currentUser &&
-                            currentUser.id;
-
-                        const isIncoming =
-                            currentUserId !== null &&
-                            currentUserId !== undefined &&
-                            senderId !== null &&
-                            senderId !== undefined &&
-                            String(senderId) !== String(currentUserId);
-
-                        /*
-                         * Öz mesajımızdırsa optimistic mesajı
-                         * təsdiqlə, amma bildiriş göstərmə.
-                         */
-
-                        const messageId = String(message.id);
-
-                        const wasAlreadyRendered =
-                            renderedMessageIds.has(messageId);
-
-                        if (reconcileOptimisticMessage(message)) {
-
-                            if (isIncoming && !wasAlreadyRendered) {
-                                incomingAdded = true;
-                            }
-
-                            return;
-                        }
-
-                        const inserted =
-                            insertServerMessageInOrder(message, true);
-
-                        /*
-                         * Yalnız həqiqətən yeni əlavə edilən
-                         * qarşı tərəfin mesajını nəzərə al.
-                         */
-                        if (inserted && isIncoming) {
-                            incomingAdded = true;
-                        }
-
-                    });
-
-                if (incomingAdded) {
-
-                    if (shouldScroll) {
-                        scrollToBottom();
-                    } else {
-                        showNewMessageButton();
-                    }
-
-                }
-
-                requestOutgoingQueue();
-
-            },
-
-            error: function (xhr) {
-
-                console.warn(
-                    "Yeni mesajlar yoxlanılmadı:",
-                    xhr.status
-                );
-
-            }
-
-        });
-
-    }
-
-
-
-    // =========================================================
-    // VISIBILITY CHANGE
-    // =========================================================
-
-    document.addEventListener(
-        "visibilitychange",
-        function () {
-
-            if (
-                document.visibilityState !==
-                "visible"
-            ) {
-
-                return;
-
-            }
-
-
-            /*
-             * Socket yoxdursa reconnect.
-             */
-            if (
-                !socket ||
-                socket.readyState !==
-                WebSocket.OPEN
-            ) {
-
-                connectWebSocket();
-
-            } else {
-
-                sendPresence();
-
-            }
-
-
-            /*
-             * User məlumatını yenilə.
-             */
-            loadConversation();
-
-
-            /*
-             * Serverdə bu müddətdə gələn
-             * mesajları yoxla.
-             */
-            checkNewMessages();
-
-
-            /*
-             * Pending queue.
-             */
+    let inboxTimer;
+    window.addEventListener("dms:inbox",({detail})=>{
+        if (String(detail?.conversation_id)!==conversationId) return;
+        if (inboxTimer) return;
+        inboxTimer = setTimeout(()=>{
+            inboxTimer = null;
+            if (!liveMessages.has(String(detail.message_id))) loadMessages();
+        },600);
+    });
+    navigator.serviceWorker?.addEventListener("message",({data})=>{
+        if (data?.type==="dms:message" && String(data.payload?.conversation_id)===conversationId) loadMessages();
+    });
+    connection = sessionSocket("/ws/chat/"+conversationId+"/", {
+        open() {
             requestOutgoingQueue();
-
+            // Cover the interval between the initial HTTP snapshot and subscription.
+            loadMessages();
+        },
+        message:handleFrame,
+        close() {
+            activeAck?.finish(false);
+            scheduleSync();
+        },
+        resume() {
+            loadMessages();
+            scheduleReceipts();
+            requestOutgoingQueue();
         }
-    );
-
-
-    // =========================================================
-    // BEFORE UNLOAD
-    // =========================================================
-
-    window.addEventListener(
-        "beforeunload",
-        function () {
-
-            if (presenceTimer) {
-
-                clearInterval(
-                    presenceTimer
-                );
-
-                presenceTimer = null;
-
-            }
-
-
-            if (reconnectTimer) {
-
-                clearTimeout(
-                    reconnectTimer
-                );
-
-                reconnectTimer = null;
-
-            }
-
-
-            /*
-             * ACK gözləyən Promise-i
-             * səhifə bağlanarkən reject et.
-             *
-             * Pending DB-də qaldığı üçün
-             * reload sonrası yenidən göndərilə bilər.
-             */
-            if (
-                waitingForAckReject
-            ) {
-
-                waitingForAckReject(
-                    new Error(
-                        "Səhifə bağlanır."
-                    )
-                );
-
-            }
-
-
-            if (socket) {
-
-                try {
-
-                    socket.close();
-
-                } catch (error) {
-
-                    // ignore
-
-                }
-
-            }
-
-        }
-    );
-
-
-    // =========================================================
-    // BACK BUTTON
-    // =========================================================
-
+    });
     $("#backButton").on(
         "click",
         function () {
@@ -5046,74 +2954,5 @@ $(document).ready(function () {
         }
     );
 
-
-    // =========================================================
-    // INITIALIZATION
-    // =========================================================
-
-    /*
-     * BURADA artıq:
-     *
-     * loadConversation();
-     * loadMessages();
-     * connectWebSocket();
-     *
-     * birbaşa çağırılmır.
-     *
-     * Əvvəl IndexedDB cache hazırlanır,
-     * sonra initializeChat() çağırılır.
-     *
-     * DB error olsa belə dbRequest.onerror
-     * initializeChat() çağırır.
-     */
-
-    // =========================================================
-    // EXPOSE CHAT WEBSOCKET FOR CALLS
-    // =========================================================
-
-    // window.DMSCallSocket = {
-
-    //     getSocket: function () {
-
-    //         return socket;
-
-    //     },
-
-    //     getConversationId: function () {
-
-    //         return conversationId;
-
-    //     },
-
-    //     getCurrentUser: function () {
-
-    //         return currentUser;
-
-    //     },
-
-    //     sendSignal: function (signal) {
-
-    //         if (
-    //             !socket ||
-    //             socket.readyState !== WebSocket.OPEN
-    //         ) {
-
-    //             console.warn(
-    //                 "Zəng siqnalı göndərilmədi: WebSocket bağlıdır."
-    //             );
-
-    //             return false;
-
-    //         }
-
-    //         socket.send(
-    //             JSON.stringify(signal)
-    //         );
-
-    //         return true;
-
-    //     }
-
-    // };
 
 });

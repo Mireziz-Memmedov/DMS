@@ -34,6 +34,8 @@ body .chat-page { height:100dvh; overflow:hidden }
 .chat-page .message-row.sent .message-bubble { background:#0b605b; color:white }
 .chat-page .message-row.received .message-bubble { background:var(--panel); color:var(--ink); border-color:var(--rule) }
 .message-row.sent .message-read.is-read { color:#84ecff }
+.message-row[data-status="failed"] .message-read { color:#ffd4d4 }
+.retry-send { cursor:pointer; background:#fff; color:#932125; font:inherit; padding:4px 8px; border:0; border-radius:8px }
 .message-meta small, .message-bubble > small { font-size:11px; opacity:.82 }
 .message-row.deleted-message p { font-style:italic; opacity:.78 }
 .chat-page .message-context-menu, #actionDialog {

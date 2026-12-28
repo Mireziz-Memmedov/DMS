@@ -80,6 +80,22 @@ async function main() {
         await page.waitForURL("**/chats.html");
         console.log("login ms", Date.now()-loginStarted);
         assert.equal(await page.evaluate(()=>Boolean(localStorage.getItem("accessToken"))),user==="Leyla");
+        if(user==="Leyla") {
+            let gets=0;
+            page.on("request",r=>{if(r.method()==="GET" && r.url().endsWith("/api/employees/")) gets++;});
+            // Newly created QA rooms have no last message and no visible row yet.
+            await page.locator('#chatList[aria-busy="false"]').waitFor({state:"attached"});
+            console.log("login -> chat list ms",Date.now()-loginStarted);
+            const nav=async name=>page.click('[data-page="'+name+'"]');
+            for (let i=0;i<2;i++) {
+                const t=Date.now();
+                await nav("contacts");
+                await page.locator("#contactsList > *").first().waitFor();
+                console.log("contacts ms",Date.now()-t);
+                await nav("chats");
+            }
+            assert.equal(gets,1);
+        }
         const opened=Date.now();
         await page.goto(base+"/chat.html?conversation=1");
         await page.locator("#chatUserName:not(:empty)").waitFor();
@@ -91,7 +107,10 @@ async function main() {
         console.log(engine,"login + chat ms",Date.now()-start);
         const row=(p,txt)=>p.locator(".message-row:not(.optimistic-message)").filter({has:p.locator("p",{hasText:txt})}).first();
         const action=async(p,txt,key)=>{
+            const t=Date.now();
             await row(p,txt).locator(".message-bubble").click();
+            await p.locator("#messageContextMenu").waitFor();
+            if (key==="info") console.log("message menu ms",Date.now()-t);
             await p.click('[data-message-action="'+key+'"]');
         };
         const send=async(p,txt)=>{
@@ -125,8 +144,10 @@ async function main() {
         await row(b,"Düzəliş").waitFor();
         for(const state of ["visible","hidden"]) {
             await action(b,"Düzəliş","react");
+            const clicked=Date.now();
             await b.locator("#actionPanel button").first().click();
             await a.locator(".message-reaction-chip").waitFor({state});
+            console.log("reaction -> peer ms",Date.now()-clicked);
         }
         await action(a,"Düzəliş","forward");
         await a.click('[data-destination="2"]');

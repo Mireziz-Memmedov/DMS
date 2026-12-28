@@ -76,10 +76,163 @@ async function logoutUser() {
 window.addEventListener("storage",e=>{
     if (authStore === localStorage && e.key==="currentUser" && e.oldValue !== e.newValue) location.reload();
 });
-function renewSocketSession(token) {
-    if (token !== authStore.getItem("accessToken")) return;
-    try {
-        const body = JSON.parse(atob(token.split(".")[1].replace(/-/g,"+").replace(/_/g,"/")));
-        if (body.exp * 1000 < Date.now()+15000) refreshSession();
-    } catch { refreshSession(); }
+// One owner, one pending connection and one reconnect timer per endpoint.
+function sessionSocket(path, handlers) {
+    const url = API_URL.replace(/^http/, "ws") + path;
+    let socket, timer, pulse, deadline, opening = false, stopped = false;
+    let attempt = 0, lastToken, waitingSince = 0, lastPing = 0;
+    const active = () => !stopped && navigator.onLine !== false && !loggingOut;
+    function schedule() {
+        if (!active() || timer) return;
+        const delay = Math.min(15000, 450 * 2 ** Math.min(attempt++, 5));
+        timer = setTimeout(() => { timer = null; connect(); }, delay * (0.8 + Math.random() * .4));
+    }
+    function detach(code, retry = true) {
+        clearInterval(pulse);
+        clearTimeout(deadline);
+        waitingSince = 0;
+        const old = socket;
+        socket = null;
+        if (old) {
+            old.onclose = old.onopen = old.onmessage = null;
+            if (old.readyState < WebSocket.CLOSING) old.close(code === 1000 ? 1000 : 4000);
+            handlers.close?.(code);
+        }
+        if (retry) schedule();
+    }
+    function ping() {
+        if (socket?.readyState !== WebSocket.OPEN || waitingSince) return;
+        lastPing = waitingSince = Date.now();
+        try { socket.send('{"type":"ping"}'); }
+        catch { detach(4002); return; }
+        deadline = setTimeout(() => detach(4002), 12000);
+    }
+    async function connect() {
+        if (!active() || socket || opening) return;
+        clearTimeout(timer);
+        timer = null;
+        opening = true;
+        try {
+            let token = authStore.getItem("accessToken");
+            if (!token) return;
+            let expires = 0;
+            try {
+                expires = JSON.parse(atob(token.split(".")[1].replace(/-/g,"+").replace(/_/g,"/"))).exp * 1000;
+            } catch { /* refresh invalid token */ }
+            if (!expires || expires < Date.now()+15000 || lastToken === token) {
+                token = await refreshSession();
+            }
+            if (!active() || !token || authStore.getItem("accessToken") !== token) return;
+            lastToken = null;
+            const ws = socket = new WebSocket(url, ["dms","dms-auth."+token]);
+            deadline = setTimeout(()=>detach(4003), 25000);
+            ws.onopen = () => {
+                clearTimeout(deadline);
+                pulse = setInterval(ping, 25000);
+                ping();
+                handlers.open?.();
+            };
+            ws.onmessage = event => {
+                let data;
+                try { data = JSON.parse(event.data); } catch { return; }
+                if (!data || typeof data !== "object") return;
+                attempt = 0;
+                if (data.type === "pong") {
+                    clearTimeout(deadline);
+                    waitingSince = 0;
+                    return;
+                }
+                handlers.message(data);
+            };
+            ws.onclose = event => {
+                if (event.code === 4401) lastToken = token;
+                if (event.code !== 1000) console.warn("DMS socket closed",path.split("/")[2],event.code);
+                detach(event.code);
+            };
+        } catch {
+            schedule();
+        } finally { opening = false; }
+    }
+    function resume() {
+        if (!active()) return;
+        if (waitingSince && Date.now()-waitingSince > 12000) detach(4002, false);
+        if (!socket) connect();
+        else if (Date.now()-lastPing > 3000) ping();
+        handlers.resume?.();
+    }
+    function close() {
+        stopped = true;
+        clearTimeout(timer);
+        timer = null;
+        detach(1000, false);
+    }
+    window.addEventListener("online",resume);
+    window.addEventListener("offline",()=>detach(4001,false));
+    window.addEventListener("pagehide",close);
+    window.addEventListener("pageshow", e=>{ if(e.persisted) {stopped=false;resume();} });
+    document.addEventListener("visibilitychange",()=>{if(!document.hidden) resume();});
+    return {connect, close, current:()=>socket};
+}
+
+// Recover committed outbox entries after navigating away from their chat.
+// The open room owns its queue. Other tabs can safely replay the same client_id.
+function recoverOutbox(account, openRoom, onSent) {
+    let running = false, timer, backoff = 1000, nextAttempt = 0;
+    const request = r => new Promise((resolve,reject)=>{
+        r.onsuccess=()=>resolve(r.result);
+        r.onerror=()=>reject(r.error);
+    });
+    const active = () => !loggingOut && navigator.onLine !== false &&
+        JSON.parse(authStore.getItem("currentUser") || "{}")?.id === account;
+    async function recover() {
+        if (!account || running || !active() || Date.now()<nextAttempt) return;
+        running = true;
+        let db, sent = false;
+        try {
+            const open = indexedDB.open("DMS_DB_"+account);
+            open.onupgradeneeded = ()=>open.transaction.abort(); // chat.js creates the schema
+            db = await request(open);
+            if (!db.objectStoreNames.contains("pendingMessages")) return;
+            db.onversionchange = ()=>db.close();
+            const store = mode => db.transaction("pendingMessages",mode).objectStore("pendingMessages");
+            const rows = await request(store("readonly").getAll());
+            rows.sort((a,b)=>Date.parse(a.created_at)-Date.parse(b.created_at));
+            for (const row of rows) {
+                if (!active()) return;
+                const room = String(row.conversationId);
+                const id = row.client_id;
+                if (room===openRoom || !/^[1-9]\d*$/.test(room) || row.sender?.id!==account ||
+                    !id || row.failed || row.saving) continue;
+                try {
+                    const m = await apiRequest({url:API_URL+"/api/conversations/"+room+"/messages/create/",
+                        type:"POST",contentType:"application/json",
+                        data:JSON.stringify({client_id:id,content:row.content,reply_to:row.reply_to || null})});
+                    if (m.id && m.sender?.id===account && m.client_id===id && String(m.conversation)===room) {
+                        await request(store("readwrite").delete(id));
+                        sent = true;
+                    }
+                } catch (e) {
+                    if ([400,403,404,409,413,422].includes(e.status)) {
+                        await request(store("readwrite").put({...row,failed:true}));
+                        continue;
+                    }
+                    backoff = Math.max(Math.min(backoff*2,30000), Number(e.getResponseHeader?.("Retry-After")||0)*1000);
+                    nextAttempt = Date.now()+backoff;
+                    clearTimeout(timer);
+                    timer = setTimeout(recover,backoff+25);
+                    return;
+                }
+            }
+            backoff = 1000;
+        } catch { /* No local outbox yet or storage blocked. */ }
+        finally {
+            db?.close();
+            running = false;
+            if (sent && active()) onSent?.();
+        }
+    }
+    window.addEventListener("online",recover);
+    window.addEventListener("pageshow",recover);
+    document.addEventListener("visibilitychange",()=>{if (!document.hidden) recover();});
+    recover();
 }

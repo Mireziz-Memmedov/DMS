@@ -7,62 +7,20 @@ $(document).ready(function () {
     // LOAD EMPLOYEES
     // =========================
 
+    let contactsRequest, contactsAt = 0;
     function loadEmployees() {
-
-        const cachedEmployees =
-            JSON.parse(
-                localStorage.getItem("dmsEmployees:" + accountId)
-            ) || null;
-
-
-        // =========================
-        // SHOW CACHE FIRST
-        // =========================
-
-        if (cachedEmployees) {
-
-            renderEmployees(
-                cachedEmployees
-            );
-
-        }
-
-
-        // =========================
-        // GET FRESH DATA
-        // =========================
-
-        apiRequest({
-
-            url: API_URL + "/api/employees/",
-            type: "GET",
-
-            success: function (employees) {
-
-                // Cache yenilə
-                localStorage.setItem(
-                    "dmsEmployees:" + accountId,
-                    JSON.stringify(employees)
-                );
-
-                // Təzə məlumatı göstər
-                renderEmployees(
-                    employees
-                );
-
-            },
-
-            error: function (xhr) {
-
-                console.log(
-                    "Əməkdaşlar yüklənmədi:",
-                    xhr.status
-                );
-
+        if (contactsRequest || Date.now() - contactsAt < 60000) return;
+        const key = "dmsEmployees:"+accountId;
+        const cached = localStorage.getItem(key);
+        if (!contactsAt && cached) renderEmployees(JSON.parse(cached));
+        contactsRequest = apiRequest({url:API_URL+"/api/employees/"}).done(employees=>{
+            contactsAt = Date.now();
+            const data = JSON.stringify(employees);
+            if (data !== cached) {
+                renderEmployees(employees);
+                try { localStorage.setItem(key,data); } catch { /* Optional local cache */ }
             }
-
-        });
-
+        }).always(()=>{contactsRequest=null;});
     }
 
 
@@ -890,7 +848,6 @@ $(document).ready(function () {
             return;
         }
 
-        const isSelf = String(userId) === String(currentUser.id);
 
         // =========================
         // OPEN CONVERSATION
@@ -926,7 +883,6 @@ $(document).ready(function () {
 
                 success: function (conversation) {
 
-                    console.log("Açılan söhbət:", conversation);
 
                     openConversation(conversation.id);
 
@@ -948,75 +904,7 @@ $(document).ready(function () {
         // SELF CHAT
         // =========================
 
-        if (isSelf) {
-
-            apiRequest({
-
-                url: API_URL + "/api/conversations/",
-                type: "GET",
-
-                success: function (response) {
-
-                    const conversations = Array.isArray(response)
-                        ? response
-                        : (response.results || []);
-
-                    const selfConversation = conversations.find(
-                        function (conversation) {
-
-                            const participants =
-                                conversation.participants || [];
-
-                            return (
-                                participants.length > 0 &&
-                                participants.every(function (user) {
-
-                                    const participantId =
-                                        typeof user === "object"
-                                            ? user.id
-                                            : user;
-
-                                    return String(participantId) ===
-                                        String(currentUser.id);
-
-                                })
-                            );
-
-                        }
-                    );
-
-                    if (selfConversation) {
-
-                        // Mövcud öz söhbətini aç.
-                        openConversation(selfConversation.id);
-
-                    } else {
-
-                        // Öz söhbəti yoxdursa, yarat.
-                        createConversation(currentUser.id);
-
-                    }
-
-                },
-
-                error: function (xhr) {
-
-                    console.error(
-                        "Söhbətlər yüklənmədi:",
-                        xhr.status
-                    );
-
-                }
-
-            });
-
-            return;
-        }
-
-        // =========================
-        // OTHER EMPLOYEE CHAT
-        // =========================
-
+        // The create endpoint already atomically looks up an existing pair, including self.
         createConversation(userId);
 
     });
@@ -1215,9 +1103,18 @@ $(document).ready(function () {
     // =========================
 
     let refreshTimer;
+    recoverOutbox(accountId,null,loadConversations);
+    setInterval(()=>{
+        if (!document.hidden && navigator.onLine && window.DMSCallSocket?.getSocket()?.readyState !== WebSocket.OPEN) {
+            loadConversations();
+        }
+    },10000);
     window.addEventListener("dms:inbox", () => {
-        clearTimeout(refreshTimer);
-        refreshTimer = setTimeout(loadConversations, 150);
+        if (refreshTimer || document.hidden) return;
+        refreshTimer = setTimeout(() => {
+            refreshTimer = null;
+            loadConversations();
+        }, 350);
     });
     document.addEventListener("visibilitychange", () => {
         if (!document.hidden) loadConversations();

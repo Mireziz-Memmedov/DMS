@@ -339,13 +339,22 @@
         const preview = document.getElementById("previewPreference");
         preview.addEventListener("change",()=>savePreferences(preview,"previews_enabled"));
         const preferenceUrl = API_URL + "/api/notification-preferences/";
-        apiRequest({ url: preferenceUrl, type: "GET" }).then(function (preferences) {
-            preview.checked = !!preferences.previews_enabled;
-            messagePreference.checked = Boolean(preferences.messages_enabled);
-            callPreference.checked = Boolean(preferences.calls_enabled);
-        }, function (error) {
-            console.warn("Bildiriş tənzimləri yüklənmədi:", error);
-        });
+        let preferencesRequested = false;
+        function loadPreferences() {
+            if (preferencesRequested) return;
+            preferencesRequested = true;
+            const inputs = [preview,messagePreference,callPreference];
+            inputs.forEach(input=>{input.disabled=true;});
+            apiRequest({url:preferenceUrl}).then(preferences=>{
+                preview.checked = !!preferences.previews_enabled;
+                messagePreference.checked = !!preferences.messages_enabled;
+                callPreference.checked = !!preferences.calls_enabled;
+            }, ()=>{preferencesRequested=false;}).always(()=>{
+                inputs.forEach(input=>{input.disabled=false;});
+            });
+        }
+        if (localStorage.getItem("dmsCurrentPage")==="profile") loadPreferences();
+        document.querySelector('[data-page="profile"]')?.addEventListener("click",loadPreferences);
 
         function savePreferences(changedInput, field) {
             changedInput.disabled = true;
