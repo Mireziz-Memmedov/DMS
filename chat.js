@@ -1,3 +1,25 @@
+// iOS can pan the visual viewport without resizing the layout viewport.
+(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const root = document.documentElement.style;
+    let frame;
+    function update() {
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(()=>{
+            if (Math.abs(viewport.scale-1) > .01) return;
+            root.setProperty("--chat-height",viewport.height+"px");
+            root.setProperty("--chat-top",Math.max(0,viewport.offsetTop)+"px");
+        });
+    }
+    viewport.addEventListener("resize",update);
+    viewport.addEventListener("scroll",update);
+    window.addEventListener("pageshow",update);
+    window.addEventListener("resize",update);
+    document.addEventListener("focusout",()=>setTimeout(update,350));
+    update();
+})();
+
 $(document).ready(function () {
 
     // =========================================================

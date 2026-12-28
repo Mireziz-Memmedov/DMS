@@ -12,7 +12,26 @@ body.dark-mode {
 }
 body :focus-visible { outline: 3px solid #31ac9b; outline-offset: 3px }
 body .dms-page, body .chat-page { background: var(--mist); color:var(--ink); min-height:100dvh }
-body .chat-page { height:100dvh; overflow:hidden }
+.chat-root, .chat-root body { margin:0; padding:0; height:100%; min-height:0; overflow:hidden; overscroll-behavior:none }
+body .chat-page {
+  position:fixed; inset:var(--chat-top,0px) 0 auto; box-sizing:border-box;
+  height:100vh; height:var(--chat-height,100dvh); min-height:0; overflow:hidden;
+  display:flex; flex-direction:column;
+  padding-inline:env(safe-area-inset-left,0px) env(safe-area-inset-right,0px);
+}
+.chat-root .messages-area { flex:1 1 0; min-height:0; overflow-y:auto; box-sizing:border-box }
+.chat-root .chat-header-actions { flex:none }
+.chat-root .chat-user-info { min-width:0; overflow:hidden }
+.chat-root #chatUserName { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.chat-root #messageInput { max-height:min(110px,calc(var(--chat-height,100vh)*.25)); overflow-y:auto }
+@media (max-width:360px) {
+  .chat-root .chat-header-left, .chat-root .chat-header-actions { gap:2px }
+  .chat-root .chat-header .chat-icon-button { width:32px; height:36px }
+}
+@media (max-height:420px) {
+  .chat-root .chat-page .chat-header { padding-block:max(3px,env(safe-area-inset-top)) 3px }
+  .chat-root .chat-page .message-input-area { padding-block:3px max(3px,env(safe-area-inset-bottom)) }
+}
 .chat-page .chat-header, .chat-page .message-input-area {
   position:relative; flex:none; height:auto; background:var(--panel); border-color:var(--rule);
   padding:12px max(12px,calc((100% - 840px)/2));

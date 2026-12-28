@@ -51,11 +51,21 @@ async function main() {
             };
         }, process.env.DMS_ICE_PROBE === "1" && user==="Leyla" && engine==="chrome");
         const page = await context.newPage();
+        const checkWidth=async()=>{
+            if (user!=="Leyla") return;
+            for(const [width,height] of [[320,568],[390,844],[844,390],[768,1024],[1280,800]]) {
+                await page.setViewportSize({width,height});
+                await page.waitForTimeout(120);
+                assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),
+                    "horizontal overflow "+width+" "+new URL(page.url()).pathname);
+            }
+        };
         page.setDefaultTimeout(18000);
         page.on("pageerror",e=>{issues.push(e.message); console.error(e.message.slice(0,100))});
         page.on("response",r=>{if(r.status()>=400)console.log(r.status(),new URL(r.url()).pathname)});
         page.on("websocket",ws=>{if(!ws.url().startsWith("ws://127.0.0.1:18765/")||ws.url().includes("?")) issues.push("WS URL")});
         await page.goto(base+"/index.html");
+        await checkWidth();
         if (user==="Leyla") {
             for (const lang of ["en","ru","az"]) {
                 await page.click("#languageButton");
@@ -86,6 +96,7 @@ async function main() {
             // Newly created QA rooms have no last message and no visible row yet.
             await page.locator('#chatList[aria-busy="false"]').waitFor({state:"attached"});
             console.log("login -> chat list ms",Date.now()-loginStarted);
+            await checkWidth();
             const nav=async name=>page.click('[data-page="'+name+'"]');
             for (let i=0;i<2;i++) {
                 const t=Date.now();
@@ -95,6 +106,12 @@ async function main() {
                 await nav("chats");
             }
             assert.equal(gets,1);
+            await nav("contacts");
+            await checkWidth();
+            await nav("profile");
+            await checkWidth();
+            await nav("chats");
+            console.log("login, chats, contacts, profile width OK");
         }
         const opened=Date.now();
         await page.goto(base+"/chat.html?conversation=1");
@@ -122,6 +139,32 @@ async function main() {
         await send(a,"Salam <b>test</b>");
         await row(b,"Salam").waitFor();
         console.log("send -> other browser ms",Date.now()-before);
+        for(const [width,height] of [[320,568],[375,667],[390,844],[412,915],[844,390],[768,1024],[1440,900]]) {
+            await b.setViewportSize({width,height});
+            await b.focus("#messageInput");
+            for(const h of [height,Math.max(220,Math.round(height*.55)),height]) {
+                await b.setViewportSize({width,height:h});
+                await b.waitForTimeout(130);
+                const measures=await b.evaluate(()=>{
+                    const rect=s=>document.querySelector(s).getBoundingClientRect();
+                    const box=document.querySelector("#messagesArea");
+                    const spacer=document.createElement("div");
+                    spacer.style.minHeight="2500px";
+                    box.append(spacer);
+                    box.scrollTop=100;
+                    const ok=box.scrollTop>0 && rect(".chat-header").top>=-1 &&
+                        rect(".message-input-area").bottom<=visualViewport.height+1 &&
+                        rect("#messageInput").bottom<=visualViewport.height+1 &&
+                        rect("#audioCallButton").right<=innerWidth+1 &&
+                        document.documentElement.scrollHeight<=innerHeight+1 && !scrollY;
+                    spacer.remove();
+                    return ok;
+                });
+                assert.ok(measures,"viewport "+width+"x"+h);
+            }
+        }
+        await b.setViewportSize({width:390,height:844});
+        console.log("21 viewport states OK");
         assert.equal(await b.locator(".message-bubble p b").count(),0);
         await a.locator(".message-read.is-read").first().waitFor();
         await action(a,"Salam","info");

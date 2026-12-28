@@ -1,4 +1,4 @@
-const CACHE_NAME = "dms-static-v5";
+const CACHE_NAME = "dms-static-v6";
 const APP_SHELL = [
     "./index.html", "./chats.html", "./chat.html", "./style.css",
     "./interface.css", "./vendor/jquery.min.js", "./vendor/css/all.min.css", "./vendor/webfonts/fa-solid-900.woff2", "./vendor/webfonts/fa-regular-400.woff2", "./reset.css", "./api.js", "./translation.js", "./dark-mode.js",
